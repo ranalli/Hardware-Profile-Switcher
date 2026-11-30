@@ -167,6 +167,21 @@ function Load-Config {
 }
 
 # ---------- Controller Discovery & UI Dialog Helpers ----------
+function Get-DeviceDisplayStatus($DeviceObj) {
+    if (-not $DeviceObj) { return 'Unknown' }
+    if ($DeviceObj.Status -eq 'OK') { return 'Enabled' }
+
+    # Check Windows ConfigManagerErrorCode (22 = CM_PROB_DISABLED)
+    $errCode = $DeviceObj.ConfigManagerErrorCode
+    if ($null -eq $errCode -and $DeviceObj.InstanceId) {
+        $probProp = Get-PnpDeviceProperty -InstanceId $DeviceObj.InstanceId -KeyName 'DEVPKEY_Device_ProblemCode' -ErrorAction SilentlyContinue
+        if ($probProp) { $errCode = $probProp.Data }
+    }
+
+    if ($errCode -eq 22) { return 'Disabled' }
+    return [string]$DeviceObj.Status
+}
+
 function Get-AvailableGameControllers {
     $oemNames = @{}
     $oemPaths = @(
@@ -200,7 +215,7 @@ function Get-AvailableGameControllers {
             DeviceManagerName = $_.FriendlyName
             ActualProductName = [string]$actualProductName
             InstanceId        = [string]$_.InstanceId
-            Status            = [string]$_.Status
+            Status            = (Get-DeviceDisplayStatus $_)
         }
     }
 
@@ -226,7 +241,7 @@ function Show-ControllerPickerDialog([string]$ProfileName, [string[]]$Preselecte
                 DeviceManagerName = $fallbackName
                 ActualProductName = "$fallbackName (Offline)"
                 InstanceId        = [string]$savedId
-                Status            = if ($dev) { [string]$dev.Status } else { 'Unknown' }
+                Status            = (Get-DeviceDisplayStatus $dev)
             })
         }
     }
@@ -270,7 +285,7 @@ function Show-ControllerPickerDialog([string]$ProfileName, [string[]]$Preselecte
     $indexToId = @{}
     for ($i = 0; $i -lt $displayList.Count; $i++) {
         $item = $displayList[$i]
-        $stateTag = if ($item.Status -ne 'OK') { " [$($item.Status)]" } else { '' }
+        $stateTag = if ($item.Status) { " [$($item.Status)]" } else { '' }
         $label = "$($item.ActualProductName)$stateTag  —  ($($item.InstanceId))"
         $idx = $clb.Items.Add($label)
         $indexToId[$idx] = $item.InstanceId
