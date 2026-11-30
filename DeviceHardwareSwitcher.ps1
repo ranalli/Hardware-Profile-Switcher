@@ -18,16 +18,25 @@ $script:LogPath     = Join-Path $script:AppDir 'service_log.txt'
 $script:TaskName    = 'ControllerProfileMonitor'
 $script:PollMs      = 3000
 
+# Capture script source path before entering functions/events
+$script:SourceScriptPath = if ($PSCommandPath) {
+    $PSCommandPath
+} elseif ($MyInvocation.MyCommand.Path) {
+    $MyInvocation.MyCommand.Path
+} else {
+    $null
+}
+
 # ---------- Auto-elevate (required for PnP device toggling & Scheduled Task) ----------
 $isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole(
     [Security.Principal.WindowsBuiltInRole]::Administrator
 )
 
 if (-not $isAdmin) {
-    if ($PSCommandPath -and (Test-Path $PSCommandPath)) {
+    if ($script:SourceScriptPath -and (Test-Path -LiteralPath $script:SourceScriptPath)) {
         Start-Process powershell.exe -Verb RunAs -ArgumentList @(
             '-NoProfile', '-ExecutionPolicy', 'Bypass', '-WindowStyle', 'Hidden',
-            '-File', "`"$PSCommandPath`""
+            '-File', "`"$($script:SourceScriptPath)`""
         )
     } else {
         Add-Type -AssemblyName System.Windows.Forms
@@ -70,7 +79,7 @@ public static class Win32Console
 [Win32Console]::Hide()
 
 # ---------- Paths & Logging ----------
-$baseDir = if ($PSCommandPath) { Split-Path $PSCommandPath } else { $script:AppDir }
+$baseDir = if ($script:SourceScriptPath) { Split-Path -Parent $script:SourceScriptPath } else { $script:AppDir }
 $script:BaseIconPng = Join-Path $baseDir 'sc.png'
 $script:BaseIconIco = Join-Path $baseDir 'sc.ico'
 $script:AppIconPng  = Join-Path $script:AppDir 'sc.png'
@@ -78,14 +87,14 @@ $script:AppIconIco  = Join-Path $script:AppDir 'sc.ico'
 
 $script:EmbeddedIconBase64 = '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'
 
-if (-not (Test-Path $script:AppDir)) {
+if (-not (Test-Path -LiteralPath $script:AppDir)) {
     New-Item -ItemType Directory -Path $script:AppDir -Force | Out-Null
 }
 
 function Write-Log([string]$Message) {
     try {
-        if ((Test-Path $script:LogPath) -and (Get-Item $script:LogPath).Length -gt 1MB) {
-            Remove-Item $script:LogPath -Force
+        if ((Test-Path -LiteralPath $script:LogPath) -and (Get-Item -LiteralPath $script:LogPath).Length -gt 1MB) {
+            Remove-Item -LiteralPath $script:LogPath -Force
         }
         Add-Content -Path $script:LogPath -Value ("{0}  {1}" -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'), $Message)
     } catch { }
@@ -95,21 +104,31 @@ Write-Log 'Dynamic Controller Profile Monitor Initializing...'
 
 # ---------- Launch at Startup ----------
 function Test-Startup {
-    return [bool](Get-ScheduledTask -TaskName $script:TaskName -ErrorAction SilentlyContinue)
+    $task = Get-ScheduledTask -TaskName $script:TaskName -ErrorAction SilentlyContinue
+    return ($null -ne $task -and (Test-Path -LiteralPath $script:LocalPs1))
 }
 
 function Set-Startup([bool]$Enable) {
     if ($Enable) {
-        if (-not (Test-Path $script:AppDir)) {
+        if (-not (Test-Path -LiteralPath $script:AppDir)) {
             New-Item -ItemType Directory -Path $script:AppDir -Force | Out-Null
         }
 
-        if ($PSCommandPath -and (Test-Path $PSCommandPath) -and ($PSCommandPath -ne $script:LocalPs1)) {
-            Copy-Item -Path $PSCommandPath -Destination $script:LocalPs1 -Force
+        if ($script:SourceScriptPath -and (Test-Path -LiteralPath $script:SourceScriptPath)) {
+            if ($script:SourceScriptPath -ne $script:LocalPs1) {
+                Copy-Item -LiteralPath $script:SourceScriptPath -Destination $script:LocalPs1 -Force
+            }
+        } elseif ($MyInvocation.MyCommand.ScriptContents) {
+            Set-Content -LiteralPath $script:LocalPs1 -Value $MyInvocation.MyCommand.ScriptContents -Encoding UTF8 -Force
         }
 
-        $user = "$env:USERDOMAIN\$env:USERNAME"
-        $action = New-ScheduledTaskAction -Execute (Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe') `
+        if (-not (Test-Path -LiteralPath $script:LocalPs1)) {
+            throw "Could not copy ControllerProfileMonitor.ps1 to $($script:LocalPs1). Please save the script locally before enabling Launch at Startup."
+        }
+
+        $user = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name
+        $psExe = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+        $action = New-ScheduledTaskAction -Execute $psExe `
             -Argument ('-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "{0}"' -f $script:LocalPs1)
         $trigger = New-ScheduledTaskTrigger -AtLogOn -User $user
         $trigger.Delay = 'PT15S'
@@ -121,7 +140,7 @@ function Set-Startup([bool]$Enable) {
 
         Register-ScheduledTask -TaskName $script:TaskName -Action $action -Trigger $trigger `
             -Principal $principal -Settings $settings -Force | Out-Null
-        Write-Log 'Launch at Startup enabled.'
+        Write-Log "Launch at Startup enabled for user '$user' pointing to '$($script:LocalPs1)'."
     } else {
         Unregister-ScheduledTask -TaskName $script:TaskName -Confirm:$false -ErrorAction SilentlyContinue
         Write-Log 'Launch at Startup disabled.'
@@ -145,9 +164,9 @@ function Save-Config {
 
 function Load-Config {
     $script:Profiles.Clear()
-    if (Test-Path $script:ConfigPath) {
+    if (Test-Path -LiteralPath $script:ConfigPath) {
         try {
-            $raw = Get-Content $script:ConfigPath -Raw | ConvertFrom-Json
+            $raw = Get-Content -LiteralPath $script:ConfigPath -Raw | ConvertFrom-Json
             if ($raw -and $raw.Profiles) {
                 foreach ($p in $raw.Profiles) {
                     $obj = [pscustomobject]@{
@@ -551,7 +570,7 @@ function Stop-SecondaryAppsForProfile($ProfileObj) {
 function Start-SecondaryAppsForProfile($ProfileObj) {
     if (-not $ProfileObj -or -not $ProfileObj.SecondaryExes) { return }
     foreach ($exePath in $ProfileObj.SecondaryExes) {
-        if (-not $exePath -or -not (Test-Path $exePath)) { continue }
+        if (-not $exePath -or -not (Test-Path -LiteralPath $exePath)) { continue }
         $procName = [System.IO.Path]::GetFileNameWithoutExtension($exePath)
         if (-not (Test-AnyProcessRunning @($procName))) {
             try {
@@ -630,7 +649,7 @@ function Convert-BitmapToIcon([System.Drawing.Bitmap]$SourceBmp) {
 $script:Tray = New-Object System.Windows.Forms.NotifyIcon
 $script:Tray.Icon = [System.Drawing.SystemIcons]::Information
 
-$hasLocalIcon = (Test-Path $script:BaseIconPng) -or (Test-Path $script:BaseIconIco) -or (Test-Path $script:AppIconPng) -or (Test-Path $script:AppIconIco)
+$hasLocalIcon = (Test-Path -LiteralPath $script:BaseIconPng) -or (Test-Path -LiteralPath $script:BaseIconIco) -or (Test-Path -LiteralPath $script:AppIconPng) -or (Test-Path -LiteralPath $script:AppIconIco)
 if (-not $hasLocalIcon) {
     try {
         Invoke-WebRequest -Uri $script:IconRepoUrl -OutFile $script:AppIconIco -UseBasicParsing
@@ -639,7 +658,7 @@ if (-not $hasLocalIcon) {
 
 $iconLoaded = $false
 foreach ($pngCandidate in @($script:BaseIconPng, $script:AppIconPng)) {
-    if (-not $iconLoaded -and (Test-Path $pngCandidate)) {
+    if (-not $iconLoaded -and (Test-Path -LiteralPath $pngCandidate)) {
         try {
             $src = New-Object System.Drawing.Bitmap($pngCandidate)
             $script:Tray.Icon = Convert-BitmapToIcon $src
@@ -649,7 +668,7 @@ foreach ($pngCandidate in @($script:BaseIconPng, $script:AppIconPng)) {
     }
 }
 foreach ($icoCandidate in @($script:BaseIconIco, $script:AppIconIco)) {
-    if (-not $iconLoaded -and (Test-Path $icoCandidate)) {
+    if (-not $iconLoaded -and (Test-Path -LiteralPath $icoCandidate)) {
         try {
             $script:Tray.Icon = New-Object System.Drawing.Icon($icoCandidate)
             $iconLoaded = $true
@@ -878,7 +897,9 @@ function Rebuild-ContextMenu {
         param($sender, $e)
         try {
             Set-Startup $sender.Checked
+            $sender.Checked = Test-Startup
         } catch {
+            Write-Log "Startup update failed: $($_.Exception.Message)"
             $sender.Checked = Test-Startup
             [void][System.Windows.Forms.MessageBox]::Show(
                 "Failed to update startup setting: $($_.Exception.Message)",
