@@ -14,14 +14,14 @@ A lightweight Windows system tray utility that automatically manages custom HID 
 
 ### Option 1: Run from PowerShell (Recommended)
 ```powershell
-Start-Process powershell -WindowStyle Hidden -ArgumentList '-NoProfile -ExecutionPolicy Bypass -Command "\(f=\"\)env:TEMP\ControllerProfileMonitor.ps1\"; irm ''https://githubusercontent.com'' -OutFile \(f; &\)f"'
+Start-Process powershell -WindowStyle Hidden -ArgumentList '-NoProfile -ExecutionPolicy Bypass -Command "\(f=\"\)env:TEMP\ControllerProfileMonitor.ps1\"; irm ''https://raw.githubusercontent.com/ranalli/Hardware-Profile-Switcher/refs/heads/main/DeviceHardwareSwitcher.ps1'' -OutFile \(f; &\)f"'
 ```
 *(Accept the UAC prompt. Avoid running directly via `Win + R` to prevent antivirus flags).*
 
 ### Option 2: Local Script (Antivirus-Friendly)
 ```powershell
 mkdir "\$env:LOCALAPPDATA\SCMonitor" -Force | Out-Null
-irm "https://githubusercontent.com" -OutFile "\$env:LOCALAPPDATA\SCMonitor\ControllerProfileMonitor.ps1"
+irm "https://raw.githubusercontent.com/ranalli/Hardware-Profile-Switcher/refs/heads/main/DeviceHardwareSwitcher.ps1" -OutFile "\$env:LOCALAPPDATA\SCMonitor\ControllerProfileMonitor.ps1"
 Start-Process powershell -ArgumentList '-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "%LOCALAPPDATA%\SCMonitor\ControllerProfileMonitor.ps1"'
 ```
 
