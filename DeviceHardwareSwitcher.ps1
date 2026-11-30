@@ -18,13 +18,20 @@ $script:LogPath     = Join-Path $script:AppDir 'service_log.txt'
 $script:TaskName    = 'ControllerProfileMonitor'
 $script:PollMs      = 3000
 
-# Capture script source path before entering functions/events
-$script:SourceScriptPath = if ($PSCommandPath) {
-    $PSCommandPath
-} elseif ($MyInvocation.MyCommand.Path) {
-    $MyInvocation.MyCommand.Path
-} else {
-    $null
+# Resolve actual script path reliably at script scope before entering WinForms event handlers
+$script:SourceScriptPath = $PSCommandPath
+if ([string]::IsNullOrWhiteSpace($script:SourceScriptPath) -and $MyInvocation.MyCommand.Path) {
+    $script:SourceScriptPath = $MyInvocation.MyCommand.Path
+}
+if ([string]::IsNullOrWhiteSpace($script:SourceScriptPath)) {
+    try {
+        $cmdLine = [Environment]::CommandLine
+        if ($cmdLine -match '(?i)(?:-File|-f)\s+"([^"]+\.ps1)"') {
+            $script:SourceScriptPath = $Matches[1]
+        } elseif ($cmdLine -match '(?i)(?:-File|-f)\s+([^\s"]+\.ps1)') {
+            $script:SourceScriptPath = $Matches[1]
+        }
+    } catch { }
 }
 
 # ---------- Auto-elevate (required for PnP device toggling & Scheduled Task) ----------
@@ -79,7 +86,11 @@ public static class Win32Console
 [Win32Console]::Hide()
 
 # ---------- Paths & Logging ----------
-$baseDir = if ($script:SourceScriptPath) { Split-Path -Parent $script:SourceScriptPath } else { $script:AppDir }
+$baseDir = if ($script:SourceScriptPath -and (Test-Path -LiteralPath $script:SourceScriptPath)) {
+    Split-Path -LiteralPath $script:SourceScriptPath
+} else {
+    $script:AppDir
+}
 $script:BaseIconPng = Join-Path $baseDir 'sc.png'
 $script:BaseIconIco = Join-Path $baseDir 'sc.ico'
 $script:AppIconPng  = Join-Path $script:AppDir 'sc.png'
@@ -100,12 +111,12 @@ function Write-Log([string]$Message) {
     } catch { }
 }
 
-Write-Log 'Dynamic Controller Profile Monitor Initializing...'
+Write-Log "Dynamic Controller Profile Monitor Initializing... (Source: '$($script:SourceScriptPath)')"
 
 # ---------- Launch at Startup ----------
 function Test-Startup {
     $task = Get-ScheduledTask -TaskName $script:TaskName -ErrorAction SilentlyContinue
-    return ($null -ne $task -and (Test-Path -LiteralPath $script:LocalPs1))
+    return ($null -ne $task) -and (Test-Path -LiteralPath $script:LocalPs1)
 }
 
 function Set-Startup([bool]$Enable) {
@@ -114,19 +125,28 @@ function Set-Startup([bool]$Enable) {
             New-Item -ItemType Directory -Path $script:AppDir -Force | Out-Null
         }
 
+        $copied = $false
         if ($script:SourceScriptPath -and (Test-Path -LiteralPath $script:SourceScriptPath)) {
-            if ($script:SourceScriptPath -ne $script:LocalPs1) {
-                Copy-Item -LiteralPath $script:SourceScriptPath -Destination $script:LocalPs1 -Force
+            $srcFull = [System.IO.Path]::GetFullPath($script:SourceScriptPath)
+            $dstFull = [System.IO.Path]::GetFullPath($script:LocalPs1)
+            if ($srcFull -ine $dstFull) {
+                Copy-Item -LiteralPath $srcFull -Destination $dstFull -Force
             }
-        } elseif ($MyInvocation.MyCommand.ScriptContents) {
-            Set-Content -LiteralPath $script:LocalPs1 -Value $MyInvocation.MyCommand.ScriptContents -Encoding UTF8 -Force
+            $copied = (Test-Path -LiteralPath $dstFull)
+        } elseif ($MyInvocation.ScriptBlock -and -not [string]::IsNullOrWhiteSpace($MyInvocation.ScriptBlock.ToString())) {
+            Set-Content -LiteralPath $script:LocalPs1 -Value $MyInvocation.ScriptBlock.ToString() -Encoding UTF8 -Force
+            $copied = (Test-Path -LiteralPath $script:LocalPs1)
         }
 
-        if (-not (Test-Path -LiteralPath $script:LocalPs1)) {
-            throw "Could not copy ControllerProfileMonitor.ps1 to $($script:LocalPs1). Please save the script locally before enabling Launch at Startup."
+        if (-not $copied -or -not (Test-Path -LiteralPath $script:LocalPs1)) {
+            throw "Could not copy script to '$($script:LocalPs1)' because source script path ('$($script:SourceScriptPath)') could not be resolved."
         }
 
         $user = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name
+        if ([string]::IsNullOrWhiteSpace($user)) {
+            $user = if ($env:USERDOMAIN) { "$env:USERDOMAIN\$env:USERNAME" } else { $env:USERNAME }
+        }
+
         $psExe = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
         $action = New-ScheduledTaskAction -Execute $psExe `
             -Argument ('-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "{0}"' -f $script:LocalPs1)
@@ -140,9 +160,12 @@ function Set-Startup([bool]$Enable) {
 
         Register-ScheduledTask -TaskName $script:TaskName -Action $action -Trigger $trigger `
             -Principal $principal -Settings $settings -Force | Out-Null
-        Write-Log "Launch at Startup enabled for user '$user' pointing to '$($script:LocalPs1)'."
+        Write-Log "Launch at Startup enabled (Script saved at '$($script:LocalPs1)', User: '$user')."
     } else {
         Unregister-ScheduledTask -TaskName $script:TaskName -Confirm:$false -ErrorAction SilentlyContinue
+        if (Test-Path -LiteralPath $script:LocalPs1) {
+            Remove-Item -LiteralPath $script:LocalPs1 -Force -ErrorAction SilentlyContinue
+        }
         Write-Log 'Launch at Startup disabled.'
     }
 }
@@ -899,8 +922,8 @@ function Rebuild-ContextMenu {
             Set-Startup $sender.Checked
             $sender.Checked = Test-Startup
         } catch {
-            Write-Log "Startup update failed: $($_.Exception.Message)"
             $sender.Checked = Test-Startup
+            Write-Log "Failed to update startup setting: $($_.Exception.Message)"
             [void][System.Windows.Forms.MessageBox]::Show(
                 "Failed to update startup setting: $($_.Exception.Message)",
                 'Controller Profile Monitor',
