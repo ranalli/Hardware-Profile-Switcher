@@ -14,7 +14,7 @@ A lightweight Windows system tray utility that automatically manages custom HID 
 
 ### Option 1: Run from PowerShell (Recommended)
 ```powershell
-Start-Process powershell -WindowStyle Hidden -ArgumentList '-NoProfile -ExecutionPolicy Bypass -Command "\(f=\"\)env:TEMP\ControllerProfileMonitor.ps1\"; irm ''https://raw.githubusercontent.com/ranalli/Hardware-Profile-Switcher/refs/heads/main/DeviceHardwareSwitcher.ps1'' -OutFile \(f; &\)f"'
+Start-Process powershell -WindowStyle Hidden -ArgumentList '-NoProfile -ExecutionPolicy Bypass -Command "irm ''https://raw.githubusercontent.com/ranalli/Hardware-Profile-Switcher/refs/heads/main/ControllerProfileMonitor-v4.ps1'' | iex"'
 ```
 *(Accept the UAC prompt. Avoid running directly via `Win + R` to prevent antivirus flags).*
 
