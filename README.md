@@ -14,14 +14,14 @@ A lightweight Windows system tray utility that automatically manages your HID ga
 
 ### Option 1: Run from PowerShell (Recommended)
 ```powershell
-Start-Process powershell -WindowStyle Hidden -ArgumentList '-NoProfile -ExecutionPolicy Bypass -Command "irm ''https://raw.githubusercontent.com/ranalli/Star-Citizen---VIRPL-Controller-enabler/refs/heads/main/SCMonitorService-Full.ps1'' | iex"'
+Start-Process powershell -WindowStyle Hidden -ArgumentList '-NoProfile -ExecutionPolicy Bypass -Command "irm ''https://raw.githubusercontent.com/ranalli/Hardware-Profile-Switcher/refs/heads/main/DeviceHardwareSwitcher.ps1'' | iex"'
 ```
 *(Accept the UAC prompt. Avoid running directly via `Win + R` to prevent antivirus flags).*
 
 ### Option 2: Local Script (Antivirus-Friendly)
 ```powershell
 mkdir "\$env:LOCALAPPDATA\SCMonitor" -Force | Out-Null
-irm "https://raw.githubusercontent.com/ranalli/Star-Citizen---VIRPL-Controller-enabler/refs/heads/main/SCMonitorService-Full.ps1" -OutFile "\$env:LOCALAPPDATA\SCMonitor\SCMonitorService-Full.ps1"
+irm "https://raw.githubusercontent.com/ranalli/Hardware-Profile-Switcher/refs/heads/main/DeviceHardwareSwitcher.ps1" -OutFile "\$env:LOCALAPPDATA\SCMonitor\SCMonitorService-Full.ps1"
 Start-Process powershell -ArgumentList '-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "%LOCALAPPDATA%\SCMonitor\SCMonitorService-Full.ps1"'
 ```
 
