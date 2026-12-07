@@ -19,13 +19,13 @@ A lightweight Windows system tray utility that automatically manages custom HID 
 
 ## Quick Start
 
-### Option 1: Run directly from PowerShell
+### Option 1: Run directly from PowerShell (Click the copy button next to the code below, paste into Powershell or Terminal, and press enter.)
 ```powershell
 Start-Process powershell -WindowStyle Hidden -ArgumentList '-NoProfile -ExecutionPolicy Bypass -Command "irm ''https://raw.githubusercontent.com/ranalli/Hardware-Profile-Switcher/refs/heads/main/ControllerProfileMonitor.ps1'' | iex"'
 ```
 Accept the UAC prompt. Avoid launching this through `Win + R`, which is more likely to trigger antivirus warnings.
 
-### Option 2: Local script (antivirus-friendly)
+### Option 2: Local script (antivirus-friendly) (Click the copy button next to the code below, paste into Powershell or Terminal, and press enter.)
 ```powershell
 $dir = Join-Path $env:LOCALAPPDATA 'SCMonitor'
 New-Item -ItemType Directory -Path $dir -Force | Out-Null
