@@ -36,7 +36,7 @@
 #>
 
 # Bump this before publishing a new release: running copies compare it with the published script to detect updates.
-$script:AppVersion  = '6.3.7'
+$script:AppVersion  = '6.4.0'
 $script:AppName     = 'Controller Profile Monitor'
 # Published copy of this script, used by Check for Updates (and as the install source when run via irm | iex).
 $script:RepoScriptUrl = 'https://raw.githubusercontent.com/ranalli/Hardware-Profile-Switcher/refs/heads/main/ControllerProfileMonitor.ps1'
@@ -4284,6 +4284,81 @@ function Get-OemDisplayName([string]$VidPid) {
 }
 
 # One row per ID slot (1-16) plus rows for connected controllers that have no ID
+# ---------- Per-device saved joystick ID ("Joystick Id" under the device's Device Parameters key) ----------
+# DirectInput remembers which joystick ID it gave each controller. Two connected controllers with the same saved
+# ID clash: only one of them is listed to games and joy.cpl. Values are 0-based (0 = joy.cpl ID 1).
+$script:EnumBase = 'SYSTEM\CurrentControlSet\Enum'
+
+function Get-DeviceJoyId([string]$InstanceId) {
+    if (-not $InstanceId) { return $null }
+    $k = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey("$($script:EnumBase)\$InstanceId\Device Parameters")
+    if (-not $k) { return $null }
+    try {
+        $v = $k.GetValue('Joystick Id')
+        if ($v -is [byte[]] -and $v.Length -ge 4) { return [BitConverter]::ToInt32($v, 0) }
+        if ($v -is [int]) { return $v }
+        return $null
+    } finally { $k.Close() }
+}
+
+function Set-DeviceJoyId([string]$InstanceId, $Id) {
+    $k = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey("$($script:EnumBase)\$InstanceId\Device Parameters", $true)
+    if (-not $k) { $k = [Microsoft.Win32.Registry]::LocalMachine.CreateSubKey("$($script:EnumBase)\$InstanceId\Device Parameters") }
+    try {
+        if ($null -eq $Id) { $k.DeleteValue('Joystick Id', $false); return }
+        $kind = [Microsoft.Win32.RegistryValueKind]::Binary
+        try { if ($k.GetValueKind('Joystick Id') -eq [Microsoft.Win32.RegistryValueKind]::DWord) { $kind = [Microsoft.Win32.RegistryValueKind]::DWord } } catch { }
+        if ($kind -eq [Microsoft.Win32.RegistryValueKind]::DWord) { $k.SetValue('Joystick Id', [int]$Id, $kind) }
+        else { $k.SetValue('Joystick Id', [BitConverter]::GetBytes([int]$Id), $kind) }
+    } finally { $k.Close() }
+}
+
+function Backup-DeviceJoyIds([string]$Reason, [string[]]$InstanceIds) {
+    if (-not (Test-Path -LiteralPath $script:JoyBackupDir)) { New-Item -ItemType Directory -Path $script:JoyBackupDir -Force | Out-Null }
+    $stamp = Get-Date -Format 'yyyyMMdd_HHmmss'
+    $n = 0
+    foreach ($id in @($InstanceIds | Where-Object { $_ } | Select-Object -Unique)) {
+        $n++
+        $file = Join-Path $script:JoyBackupDir ("{0}_{1}_Device{2}_{3}.reg" -f $stamp, ($Reason -replace '[^A-Za-z0-9]', ''), $n, (($id -replace '^.*\\(VID_[0-9A-F]{4}&PID_[0-9A-F]{4}).*$', '$1') -replace '[^A-Za-z0-9_]', '_'))
+        & reg.exe export "HKLM\$($script:EnumBase)\$id\Device Parameters" $file /y 2>&1 | Out-Null
+    }
+    if ($n) { Write-Log "Joystick IDs: backed up the saved IDs of $n device(s) before '$Reason'." 'Debug' }
+}
+
+# Saved IDs for the present game controllers: list of @{ Device; Id }
+function Get-SavedJoyIds {
+    $list = @()
+    foreach ($g in @($script:DeviceCache | Where-Object { $_ -and $_.IsGameController })) {
+        $list += [pscustomobject]@{ Device = $g; Id = (Get-DeviceJoyId ([string]$g.InstanceId)) }
+    }
+    return $list
+}
+
+# Enabled controllers whose saved ID is shared with another connected controller and that games can't see
+function Get-JoyIdClashes($DiSees) {
+    $saved = @(Get-SavedJoyIds | Where-Object { $null -ne $_.Id })
+    $out = @()
+    foreach ($grp in @($saved | Group-Object Id | Where-Object { $_.Count -gt 1 })) {
+        $members = @($grp.Group | Where-Object { $_.Device.Status -eq 'Enabled' })
+        if ($members.Count -lt 2) { continue }
+        # The controller(s) games can already see keep the ID; if that can't be checked, the first one keeps it
+        $keepers = @($members | Where-Object { $m = $_; $null -ne $DiSees -and @($DiSees | Where-Object { $_ -eq ([string]$m.Device.VidPid).ToUpperInvariant() }).Count -gt 0 })
+        if ($keepers.Count -eq 0) { $keepers = @($members[0]) }
+        if ($keepers.Count -ge $members.Count) { continue }
+        foreach ($m in $members) {
+            if (@($keepers | Where-Object { $_.Device.InstanceId -eq $m.Device.InstanceId }).Count) { continue }
+            $others = @($grp.Group | Where-Object { $_.Device.InstanceId -ne $m.Device.InstanceId } | ForEach-Object { $_.Device.ActualProductName })
+            $out += [pscustomobject]@{ Device = $m.Device; Id = [int]$m.Id; With = ($others -join ', ') }
+        }
+    }
+    return $out
+}
+
+function Get-FreeJoyId([int[]]$Used) {
+    for ($i = 0; $i -lt 16; $i++) { if ($Used -notcontains $i) { return $i } }
+    return $null
+}
+
 function Get-JoyIdRows {
     $roots = @(Get-JoyTableRoots)
     $table = Read-JoyTable $roots[0]
@@ -4340,6 +4415,7 @@ function Get-JoyIdRows {
     }
 
     # Enabled controllers that have no ID at all
+    $clashes = @(Get-JoyIdClashes $diSees)
     $counted = @{}
     foreach ($g in @($games | Where-Object { $_.Status -eq 'Enabled' })) {
         $vp = ([string]$g.VidPid).ToUpperInvariant()
@@ -4351,7 +4427,12 @@ function Get-JoyIdRows {
                 $rows.Add([pscustomobject]@{ Slot = 0; VidPid = $vp; Kind = 'NoIdOk'; Status = 'No ID yet - games can see it'; Name = [string]$g.ActualProductName; Sees = 'DirectInput: yes'; Users = (Get-DeviceUsers ([string]$g.InstanceId)); Devices = @($g) })
             } else {
                 $diText = if ($null -eq $diSees) { '' } else { 'DirectInput: NO' }
-                $rows.Add([pscustomobject]@{ Slot = 0; VidPid = $vp; Kind = 'Missing'; Status = 'NOT SEEN BY GAMES - click Diagnose'; Name = [string]$g.ActualProductName; Sees = $diText; Users = (Get-DeviceUsers ([string]$g.InstanceId)); Devices = @($g) })
+                $cl = @($clashes | Where-Object { $_.Device.InstanceId -eq $g.InstanceId } | Select-Object -First 1)
+                if ($cl.Count) {
+                    $rows.Add([pscustomobject]@{ Slot = 0; VidPid = $vp; Kind = 'Clash'; Status = "ID CLASH - shares saved ID $($cl[0].Id + 1) with $($cl[0].With) - click Fix problems"; Name = [string]$g.ActualProductName; Sees = $diText; Users = (Get-DeviceUsers ([string]$g.InstanceId)); Devices = @($g) })
+                } else {
+                    $rows.Add([pscustomobject]@{ Slot = 0; VidPid = $vp; Kind = 'Missing'; Status = 'NOT SEEN BY GAMES - click Diagnose'; Name = [string]$g.ActualProductName; Sees = $diText; Users = (Get-DeviceUsers ([string]$g.InstanceId)); Devices = @($g) })
+                }
             }
         }
     }
@@ -4427,6 +4508,12 @@ function Move-JoySlot([int]$From, [int]$To) {
             if ($ea) { Write-JoySlot $root $To $ea }
             if ($eb) { Write-JoySlot $root $From $eb }
         }
+        $moveIds = @()
+        if ($a) { foreach ($d in @($a.Devices)) { $moveIds += [string]$d.InstanceId } }
+        if ($b) { foreach ($d in @($b.Devices)) { $moveIds += [string]$d.InstanceId } }
+        Backup-DeviceJoyIds "move$From-$To" $moveIds
+        if ($a) { foreach ($d in @($a.Devices)) { try { Set-DeviceJoyId ([string]$d.InstanceId) ($To - 1) } catch { } } }
+        if ($b) { foreach ($d in @($b.Devices)) { try { Set-DeviceJoyId ([string]$d.InstanceId) ($From - 1) } catch { } } }
         Write-Log "Joystick IDs: $what."
         $devs = @()
         foreach ($row in @($a, $b)) { if ($row) { $devs += @($row.Devices | Where-Object { $_.Status -eq 'Enabled' }) } }
@@ -4517,9 +4604,10 @@ function Restore-ControllerGrabbers([object[]]$Apps) {
 function Invoke-JoyIdFix {
     $rows = @(Get-JoyIdRows)
     $clear = @($rows | Where-Object { $_.Slot -gt 0 -and $_.Kind -in @('Broken', 'Stale', 'Duplicate') })
-    $missing = @($rows | Where-Object { $_.Kind -eq 'Missing' })
+    $missing = @($rows | Where-Object { $_.Kind -in @('Missing', 'Clash') })
+    $clashes = @(Get-JoyIdClashes (Get-DirectInputVidPids -Fresh))
     $apps = @(Get-ControllerGrabberProcesses)
-    if ($clear.Count -eq 0 -and $missing.Count -eq 0) {
+    if ($clear.Count -eq 0 -and $missing.Count -eq 0 -and $clashes.Count -eq 0) {
         $msg = 'No problems found.'
         if (@($rows | Where-Object { $_.Kind -eq 'Reserved' }).Count -gt 0) {
             $msg += "`n`nSome IDs belong to controllers that a profile has disabled, so they can't be checked right now. Activate the profile that uses them, then check again."
@@ -4530,6 +4618,22 @@ function Invoke-JoyIdFix {
     $plan = @()
     foreach ($a in $apps) { $plan += "Close $($a.Title)$(if ($a.ProfileApp) { ' (reopened afterwards)' })" }
     foreach ($r in $clear) { $plan += "Clear ID $($r.Slot): $($r.Name) - $($r.Kind.ToLower())" }
+    # Free saved IDs: not used by any other connected controller (enabled or disabled) or by another model's table slot
+    $newIds = @{}
+    if ($clashes.Count) {
+        $clashIds = @($clashes | ForEach-Object { [string]$_.Device.InstanceId })
+        $used = @(Get-SavedJoyIds | Where-Object { $null -ne $_.Id -and $clashIds -notcontains [string]$_.Device.InstanceId } | ForEach-Object { [int]$_.Id })
+        $clashVps = @($clashes | ForEach-Object { ([string]$_.Device.VidPid).ToUpperInvariant() })
+        $tbl = Read-JoyTable (@(Get-JoyTableRoots)[0])
+        foreach ($slot in @($tbl.Keys)) { if ($clashVps -notcontains $tbl[$slot].OEMName -and @($clear | Where-Object { $_.Slot -eq $slot }).Count -eq 0) { $used += ($slot - 1) } }
+        foreach ($c in $clashes) {
+            $free = Get-FreeJoyId $used
+            if ($null -eq $free) { continue }
+            $used += $free
+            $newIds[[string]$c.Device.InstanceId] = $free
+            $plan += "Give $($c.Device.ActualProductName) joystick ID $($free + 1) (it shares ID $($c.Id + 1) with $($c.With))"
+        }
+    }
     $reconnect = @()
     foreach ($r in @($clear | Where-Object { $_.Kind -eq 'Broken' }) + $missing) { $reconnect += @($r.Devices | Where-Object { $_.Status -eq 'Enabled' }) }
     $reconnect = @($reconnect | Sort-Object InstanceId -Unique)
@@ -4537,6 +4641,7 @@ function Invoke-JoyIdFix {
     $plan += 'Check again whether games can see every controller'
     if (-not (Confirm-Action 'Fix joystick IDs' "These steps will run:`n`n- $($plan -join "`n- ")`n`nClose any game first. Working IDs are left alone. A backup is saved first.")) { return }
     [void](Backup-JoyRegistry 'fix' @($clear | ForEach-Object { $_.VidPid } | Select-Object -Unique))
+    if ($newIds.Count) { Backup-DeviceJoyIds 'fix' @($newIds.Keys) }
     $state = @{ Reopened = @() }
     Invoke-WithPollerHeld {
         try {
@@ -4545,6 +4650,12 @@ function Invoke-JoyIdFix {
                 try { Close-ControllerGrabbers $apps } finally { Clear-Busy }
             }
             foreach ($root in @(Get-JoyTableRoots)) { foreach ($r in $clear) { Clear-JoySlot $root $r.Slot } }
+            foreach ($inst in @($newIds.Keys)) {
+                try {
+                    Set-DeviceJoyId $inst $newIds[$inst]
+                    Write-Log "Joystick IDs: set the saved joystick ID of $inst to $($newIds[$inst] + 1) (was clashing)."
+                } catch { Write-Log "Joystick IDs: couldn't set the saved ID of $($inst): $($_.Exception.Message)" }
+            }
             Write-Log "Joystick IDs: fix closed $($apps.Count) program(s), cleared $($clear.Count) ID(s) and reconnects $($reconnect.Count) controller(s)."
             Invoke-ControllerReconnect $reconnect 1500 'Re-registering controllers'
         } finally {
@@ -4595,6 +4706,13 @@ function Invoke-JoyIdRebuild {
                 [System.Windows.Forms.Application]::DoEvents()
             }
             foreach ($root in @(Get-JoyTableRoots)) { for ($s = 1; $s -le 16; $s++) { Clear-JoySlot $root $s } }
+            Backup-DeviceJoyIds 'rebuild' @($ordered | ForEach-Object { [string]$_.InstanceId })
+            $i = 0
+            foreach ($d in $ordered) {
+                # Assign IDs in the new order up front, so no two controllers can end up sharing one
+                try { Set-DeviceJoyId ([string]$d.InstanceId) $i } catch { }
+                $i++
+            }
             [void](Invoke-DiHelper 'notify')
             Start-Sleep -Milliseconds 800
             $n = 0
@@ -6435,7 +6553,26 @@ function Invoke-ControllerDiagnosis($Row) {
         if ($procs.Count) { $out.Add("Running programs that can hold or hide controllers: $($procs -join ', ')") }
         $out.Add('')
 
-        # 6. DirectInput's per-model settings
+        # 6. Saved joystick IDs of every connected controller
+        $saved = @(Get-SavedJoyIds)
+        if ($saved.Count) {
+            $out.Add('Saved joystick IDs (DirectInput):')
+            foreach ($sv in $saved) {
+                $mine = if ($d -and $sv.Device.InstanceId -eq $d.InstanceId) { '  <- this controller' } else { '' }
+                $out.Add("  $(if ($null -ne $sv.Id) { "ID $($sv.Id + 1)" } else { 'none' })  $($sv.Device.ActualProductName) [$($sv.Device.Status)]$mine")
+            }
+            if ($d) {
+                $myId = Get-DeviceJoyId ([string]$d.InstanceId)
+                $dupe = @($saved | Where-Object { $null -ne $myId -and $_.Id -eq $myId -and $_.Device.InstanceId -ne $d.InstanceId })
+                if ($dupe.Count) {
+                    $out.Add("[PROBLEM] Saved ID $($myId + 1) is also used by $((@($dupe | ForEach-Object { $_.Device.ActualProductName })) -join ', '). Only one of them is shown to games.")
+                    $causes.Insert(0, 'Joystick ID clash: this controller has the same saved ID as another connected controller, so DirectInput shows only one of them. Click Fix problems to give it a free ID.')
+                }
+            }
+            $out.Add('')
+        }
+
+        # 7. DirectInput's per-model settings
         foreach ($loc in @("HKCU:\$($script:JoyPropsBase)\Joystick\OEM\$vp", "HKLM:\$($script:JoyPropsBase)\Joystick\OEM\$vp", "HKCU:\$($script:JoyPropsBase)\DirectInput\$vp")) {
             if (-not (Test-Path -LiteralPath $loc)) { continue }
             $p = Get-ItemProperty -LiteralPath $loc
@@ -6506,6 +6643,7 @@ function Fill-JoyIdList {
                 'OK'        { $it.SubItems[1].ForeColor = $script:Theme.Ok }
                 'Broken'    { $it.SubItems[1].ForeColor = $script:Theme.Bad }
                 'Missing'   { $it.SubItems[1].ForeColor = $script:Theme.Bad }
+                'Clash'     { $it.SubItems[1].ForeColor = $script:Theme.Bad }
                 'NoIdOk'    { $it.SubItems[1].ForeColor = $script:Theme.Ok }
                 'Duplicate' { $it.SubItems[1].ForeColor = $script:Theme.Warn }
                 'Stale'     { $it.SubItems[1].ForeColor = $script:Theme.Warn }
@@ -6516,14 +6654,16 @@ function Fill-JoyIdList {
         if ($keep -ge 0 -and $keep -lt $lv.Items.Count) { $lv.Items[$keep].Selected = $true }
     } finally { $lv.EndUpdate() }
 
-    $bad = @($rows | Where-Object { $_.Kind -in @('Broken', 'Missing') })
+    $bad = @($rows | Where-Object { $_.Kind -in @('Broken', 'Missing', 'Clash') })
     $warn = @($rows | Where-Object { $_.Kind -in @('Stale', 'Duplicate') })
     $res = @($rows | Where-Object { $_.Kind -eq 'Reserved' })
     $lines = @()
     if ($script:SlotCache.Count -eq 0) { $lines += "Windows' joystick check couldn't run, so IDs are listed without testing them." }
     if ($script:DiApiError) { $lines += "DirectInput check failed: $($script:DiApiError)." }
     $badNames = (@($bad | ForEach-Object { $_.Name }) | Select-Object -Unique) -join ', '
-    if (@($bad | Where-Object { $_.Kind -eq 'Broken' }).Count -gt 0) { $lines += "Controller(s) with a broken ID: $badNames. Click Fix problems." }
+    $clashRows = @($bad | Where-Object { $_.Kind -eq 'Clash' })
+    if ($clashRows.Count -gt 0) { $lines += "$((@($clashRows | ForEach-Object { $_.Name })) -join ', ') can't be seen by games because another connected controller has the same saved joystick ID. Click Fix problems to give it a free ID." }
+    elseif (@($bad | Where-Object { $_.Kind -eq 'Broken' }).Count -gt 0) { $lines += "Controller(s) with a broken ID: $badNames. Click Fix problems." }
     elseif ($bad.Count -gt 0) { $lines += "Games can't see: $badNames. Click Fix problems (it closes tools such as JoyToKey and the VPC software, reconnects the controller, then reopens your profile's apps). If that doesn't help, click Diagnose." }
     $noid = @($rows | Where-Object { $_.Kind -eq 'NoIdOk' })
     if ($noid.Count -gt 0) { $lines += "$((@($noid | ForEach-Object { $_.Name })) -join ', ') can be seen by games but has no joy.cpl ID yet. Opening Game Controllers usually assigns one." }
