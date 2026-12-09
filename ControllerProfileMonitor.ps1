@@ -36,7 +36,7 @@
 #>
 
 # Bump this before publishing a new release: running copies compare it with the published script to detect updates.
-$script:AppVersion  = '6.1.7'
+$script:AppVersion  = '6.2.0'
 $script:AppName     = 'Controller Profile Monitor'
 # Published copy of this script, used by Check for Updates (and as the install source when run via irm | iex).
 $script:RepoScriptUrl = 'https://raw.githubusercontent.com/ranalli/Hardware-Profile-Switcher/refs/heads/main/ControllerProfileMonitor.ps1'
@@ -2202,9 +2202,11 @@ function Check-ForUpdate([bool]$Silent = $false) {
         if (-not $remoteVer) { throw 'The published script has no version number.' }
         $localVer = [version]$script:AppVersion
         Write-Log "Update check: installed v$localVer, published v$remoteVer."
+        if ($remoteVer -gt $localVer) { $script:LastUpdateResult = "v$remoteVer available (checked $(Get-Date -Format 'HH:mm'))" }
 
         if ($remoteVer -le $localVer) {
             Write-Log "Update check: up to date (v$localVer)."
+            $script:LastUpdateResult = "Up to date (checked $(Get-Date -Format 'HH:mm'))"
             if (-not $Silent) {
                 [void][System.Windows.Forms.MessageBox]::Show("You're up to date.`n`nInstalled version: $localVer`nLatest published version: $remoteVer`n`n(Checked: $($script:RepoScriptUrl))", $script:AppName)
             }
@@ -2247,6 +2249,7 @@ function Check-ForUpdate([bool]$Silent = $false) {
         Restart-App $primary
     } catch {
         Write-Log "Update check failed: $($_.Exception.Message)"
+        $script:LastUpdateResult = "Check failed at $(Get-Date -Format 'HH:mm')"
         if (-not $Silent) {
             [void][System.Windows.Forms.MessageBox]::Show("Update check failed:`n$($_.Exception.Message)", $script:AppName)
         }
@@ -2404,6 +2407,63 @@ function Get-UniqueProfileName([string]$Base) {
     return $name
 }
 
+# Usage statistics per profile (persisted) and for this session
+$script:ProfileStats    = @{}          # name -> { Activations; TotalSeconds; LastActive (ISO time) }
+$script:SessionStart    = Get-Date
+$script:SessionSwitches = 0
+$script:ActiveSince     = $null
+$script:LastUpdateResult = 'Not checked this session'
+
+function Get-ProfileStat([string]$Name) {
+    if (-not $script:ProfileStats.ContainsKey($Name)) {
+        $script:ProfileStats[$Name] = [pscustomobject]@{ Activations = 0; TotalSeconds = 0; LastActive = '' }
+    }
+    return $script:ProfileStats[$Name]
+}
+
+# Called whenever the active profile changes
+function Update-ProfileStats([string]$Prev, [string]$Next) {
+    $now = Get-Date
+    if ($Prev -and $script:ActiveSince) {
+        $st = Get-ProfileStat $Prev
+        $st.TotalSeconds = [int]$st.TotalSeconds + [int]($now - $script:ActiveSince).TotalSeconds
+        $st.LastActive = $now.ToString('o')
+    }
+    if ($Next) {
+        $st = Get-ProfileStat $Next
+        $st.Activations = [int]$st.Activations + 1
+        $st.LastActive = $now.ToString('o')
+        $script:ActiveSince = $now
+    } else {
+        $script:ActiveSince = $null
+    }
+    $script:SessionSwitches++
+}
+
+function Get-ProfileActiveSeconds([string]$Name) {
+    $total = 0
+    if ($script:ProfileStats.ContainsKey($Name)) { $total = [int]$script:ProfileStats[$Name].TotalSeconds }
+    if ($Name -eq $script:ActiveProfileName -and $script:ActiveSince) { $total += [int]((Get-Date) - $script:ActiveSince).TotalSeconds }
+    return $total
+}
+
+function Format-Duration([double]$Seconds) {
+    $t = [TimeSpan]::FromSeconds([Math]::Max(0, $Seconds))
+    if ($t.TotalHours -ge 1) { return ('{0}h {1:00}m' -f [int][Math]::Floor($t.TotalHours), $t.Minutes) }
+    if ($t.TotalMinutes -ge 1) { return ('{0}m {1:00}s' -f $t.Minutes, $t.Seconds) }
+    return ('{0}s' -f $t.Seconds)
+}
+
+function Format-Ago([string]$Iso) {
+    if (-not $Iso) { return 'never' }
+    try { $d = [DateTime]::Parse($Iso, $null, [System.Globalization.DateTimeStyles]::RoundtripKind) } catch { return '' }
+    $span = (Get-Date) - $d
+    if ($span.TotalMinutes -lt 1) { return 'just now' }
+    if ($span.TotalHours -lt 1) { return "$([int]$span.TotalMinutes) min ago" }
+    if ($span.TotalDays -lt 1) { return "$([int]$span.TotalHours) h ago" }
+    return $d.ToString('yyyy-MM-dd HH:mm')
+}
+
 # Registry backups for the system-wide tweaks (tweak id -> list of original values)
 $script:TweakBackups = @{}
 # What the active profile changed (power plan, USB suspend, mouse, closed apps), so it can be put back
@@ -2416,6 +2476,7 @@ function Save-Config {
             DefaultAudio = $script:DefaultAudio
             GlobalPtt    = $script:GlobalPtt
             TweakBackups = $script:TweakBackups
+            ProfileStats = $script:ProfileStats
             PerfRestore  = $script:PerfState
             Profiles     = @($script:Profiles)
         }
@@ -2452,6 +2513,15 @@ function Load-Config {
                 foreach ($prop in $raw.TweakBackups.PSObject.Properties) { $script:TweakBackups[$prop.Name] = @($prop.Value) }
             }
             if ($raw -and $raw.PerfRestore) { $script:PerfState = $raw.PerfRestore }
+            if ($raw -and $raw.ProfileStats) {
+                foreach ($prop in $raw.ProfileStats.PSObject.Properties) {
+                    $script:ProfileStats[$prop.Name] = [pscustomobject]@{
+                        Activations  = [int]$prop.Value.Activations
+                        TotalSeconds = [int]$prop.Value.TotalSeconds
+                        LastActive   = [string]$prop.Value.LastActive
+                    }
+                }
+            }
             if ($raw -and $raw.GlobalPtt) {
                 $script:GlobalPtt = ConvertTo-PttSettings $raw.GlobalPtt $false
             }
@@ -4025,6 +4095,10 @@ function Apply-ProfileState([string]$TargetProfileName, [bool]$ForceReapply = $f
 
     $prevName = $script:ActiveProfileName
     $script:ActiveProfileName = if ($nextProfile) { $nextProfile.Name } else { '' }
+    if ($prevName -ne $script:ActiveProfileName) {
+        Update-ProfileStats $prevName $script:ActiveProfileName
+        Save-Config
+    }
 
     $targetDeviceSet = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
     if ($nextProfile) {
@@ -4738,6 +4812,7 @@ function Request-DeviceScan([bool]$All = $false) {
         param($result, $err)
         $script:UI.ScanRunning = $false
         $script:DeviceCache = @($result | Where-Object { $_ -and $_.InstanceId })
+        $script:UI.LastScanTime = Get-Date -Format 'HH:mm:ss'
         $msg = "Found $($script:DeviceCache.Count) device(s) at $(Get-Date -Format 'HH:mm:ss')."
         if ($err) { $msg += " (Some details could not be read: $err)" }
         Set-ScanIndicators $false $msg
@@ -4793,6 +4868,7 @@ function Refresh-ProfileList($SelectProfile = $null) {
     } finally { $ui.SuppressSelect = $false }
     if ((Get-SelectedProfile) -ne $ui.EditorProfile) { Load-ProfileEditor }
     Fill-MicProfileList
+    if ($ui.DashProfile -and $ui.DashProfile.Items.Count -ne $script:Profiles.Count) { Fill-DashProfileCombo }
 }
 
 function Load-ProfileEditor {
@@ -5335,6 +5411,189 @@ function New-PathGroup([string]$Title, [string]$Hint, [string]$Which) {
     return @{ Group = $gb; List = $lb; Flow = $flow }
 }
 
+# ---------- Dashboard tab ----------
+function New-DashCard([System.Windows.Forms.Control]$Parent, [string]$Title, [int]$X, [int]$Y, [int]$W, [int]$H) {
+    $p = New-Object System.Windows.Forms.Panel
+    $p.Location = UiPt $X $Y; $p.Size = UiSz $W $H; $p.BackColor = [System.Drawing.Color]::White; $p.BorderStyle = 'FixedSingle'
+    $bar = New-Object System.Windows.Forms.Panel
+    $bar.Location = UiPt 0 0; $bar.Size = UiSz 4 $H; $bar.BackColor = $script:Theme.Muted
+    $t = New-UiLabel $Title.ToUpper() 14 8 ($W - 20) 16
+    $t.ForeColor = $script:Theme.Muted; $t.Font = $script:UI.FontSmall
+    $v = New-UiLabel '' 13 24 ($W - 20) 28
+    $v.Font = $script:UI.FontH2; $v.AutoEllipsis = $true
+    $sb = New-UiLabel '' 14 54 ($W - 20) ($H - 58)
+    $sb.ForeColor = $script:Theme.Muted; $sb.Font = $script:UI.FontSmall
+    $p.Controls.AddRange(@($bar, $t, $v, $sb))
+    $Parent.Controls.Add($p)
+    return @{ Panel = $p; Bar = $bar; Value = $v; Sub = $sb }
+}
+
+function Set-DashCard($Card, [string]$Value, [string]$Sub, [System.Drawing.Color]$Color) {
+    if ($Card.Value.Text -ne $Value) { $Card.Value.Text = $Value }
+    if ($Card.Sub.Text -ne $Sub) { $Card.Sub.Text = $Sub }
+    $Card.Bar.BackColor = $Color
+    $Card.Value.ForeColor = if ($Color -eq $script:Theme.Muted) { [System.Drawing.Color]::FromArgb(25, 30, 40) } else { $Color }
+}
+
+# Names of every running process (lower case), for "trigger running" checks
+function Get-RunningProcessSet {
+    $set = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+    foreach ($p in [System.Diagnostics.Process]::GetProcesses()) {
+        try { [void]$set.Add($p.ProcessName) } catch { } finally { $p.Dispose() }
+    }
+    return ,$set
+}
+
+function Fill-DashProfileCombo {
+    $ui = $script:UI
+    $prev = [string]$ui.DashProfile.SelectedItem
+    $ui.DashProfile.Items.Clear()
+    foreach ($p in $script:Profiles) { [void]$ui.DashProfile.Items.Add([string]$p.Name) }
+    $want = if ($script:ManualOverrideName) { $script:ManualOverrideName } elseif ($script:ActiveProfileName) { $script:ActiveProfileName } else { $prev }
+    $idx = if ($want) { $ui.DashProfile.Items.IndexOf($want) } else { -1 }
+    if ($idx -lt 0 -and $ui.DashProfile.Items.Count -gt 0) { $idx = 0 }
+    $ui.DashProfile.SelectedIndex = $idx
+}
+
+function Update-DashActivateButton {
+    $ui = $script:UI
+    $name = [string]$ui.DashProfile.SelectedItem
+    $ui.BtnDashActivate.Enabled = [bool]$name
+    $ui.BtnDashActivate.Text = if ($name -and $script:ManualOverrideName -eq $name) { 'Release manual override' } else { 'Activate (manual)' }
+    $ui.BtnDashPause.Text = if ($script:IsPaused) { 'Resume poller' } else { 'Pause poller' }
+}
+
+function Update-Dashboard {
+    $ui = $script:UI
+    if (-not $ui -or -not $ui.Ready -or -not $ui.DashProfiles) { return }
+    $now = Get-Date
+    $running = Get-RunningProcessSet
+    $T = $script:Theme
+
+    # ----- Profile card -----
+    if ($script:IsPaused) {
+        $val = if ($script:ActiveProfileName) { $script:ActiveProfileName } else { 'Idle' }
+        Set-DashCard $ui.CardProfile $val "Poller paused - profiles won't switch automatically.`nSession: $($script:SessionSwitches) switch(es) since $($script:SessionStart.ToString('HH:mm'))" $T.Warn
+    } elseif ($script:ActiveProfileName) {
+        $how = if ($script:ManualOverrideName) { 'Manual override' } else {
+            $p = $script:Profiles | Where-Object { $_.Name -eq $script:ActiveProfileName } | Select-Object -First 1
+            $hit = @(Get-ProcessNamesFromPaths $p.TriggerExes | Where-Object { $running.Contains($_) })
+            if ($hit.Count -gt 0) { "Triggered by $($hit[0]).exe" } else { 'Automatic' }
+        }
+        $since = if ($script:ActiveSince) { Format-Duration ($now - $script:ActiveSince).TotalSeconds } else { '' }
+        Set-DashCard $ui.CardProfile $script:ActiveProfileName "$how - active for $since`nSession: $($script:SessionSwitches) switch(es) since $($script:SessionStart.ToString('HH:mm'))" $(if ($script:ManualOverrideName) { $T.Accent } else { $T.Ok })
+    } else {
+        Set-DashCard $ui.CardProfile 'Idle' "No trigger program is running.`nSession: $($script:SessionSwitches) switch(es) since $($script:SessionStart.ToString('HH:mm'))" $T.Muted
+    }
+
+    # ----- Controllers card -----
+    $managed = @(Get-AllManagedDeviceIds)
+    if ($null -eq $script:DeviceCache) {
+        Set-DashCard $ui.CardCtl "$($managed.Count) managed" "Not scanned yet. Click Rescan devices." $T.Muted
+    } else {
+        $games = @($script:DeviceCache | Where-Object { $_ -and $_.IsGameController })
+        $enabled = @($games | Where-Object { $_.Status -eq 'Enabled' }).Count
+        $connectedManaged = @($managed | Where-Object { $id = $_; $script:DeviceCache | Where-Object { $_ -and ([string]$_.InstanceId) -ieq $id } }).Count
+        $missing = $managed.Count - $connectedManaged
+        $sub = "$($games.Count) connected, $($managed.Count) used by profiles"
+        if ($missing -gt 0) { $sub += "`n$missing profile controller(s) not connected" } else { $sub += "`nLast scan $($ui.LastScanTime)" }
+        Set-DashCard $ui.CardCtl "$enabled of $($games.Count) enabled" $sub $(if ($missing -gt 0) { $T.Warn } else { $T.Ok })
+    }
+
+    # ----- Mic card -----
+    if (-not $script:PttActive) {
+        $why = if ($script:PttSuspended) { 'Suspended from the Mic Hotkeys tab' } else { 'Not set up for the current profile' }
+        Set-DashCard $ui.CardMic 'Off' $why $T.Muted
+    } else {
+        $open = [PushToTalk]::IsMicOpen
+        Set-DashCard $ui.CardMic $(if ($open) { 'LIVE' } else { 'MUTED' }) "$($script:PttStatus)" $(if ($open) { $T.Bad } else { $T.Ok })
+    }
+
+    # ----- System card (refreshed less often: powercfg is slower) -----
+    if (-not $ui.DashPlanTime -or ($now - $ui.DashPlanTime).TotalSeconds -ge 10) {
+        $ui.DashPlanTime = $now
+        $active = Get-PowerPlans | Where-Object { $_.Active } | Select-Object -First 1
+        $ui.DashPlanName = if ($active) { $active.Name } else { 'Unknown plan' }
+    }
+    $changes = @()
+    if ($script:PerfState) {
+        if ($script:PerfState.PowerPrev) { $changes += 'power plan' }
+        if ($script:PerfState.UsbScheme) { $changes += 'USB suspend off' }
+        if ($script:PerfState.MousePrev) { $changes += 'mouse accel off' }
+        $closedApps = @($script:PerfState.Closed | Where-Object { $_ })
+        if ($closedApps.Count -gt 0) { $changes += "$($closedApps.Count) app(s) closed" }
+    }
+    $perfLine = if ($changes.Count -gt 0) { "Profile changes: $($changes -join ', ')" } else { 'No profile performance changes active' }
+    Set-DashCard $ui.CardSys $ui.DashPlanName "$perfLine`n$($script:TweakBackups.Count) tweak(s) applied here  |  $($script:LastUpdateResult)" $(if ($changes.Count -gt 0) { $T.Accent } else { $T.Muted })
+
+    # ----- Audio line -----
+    $ap = $script:Profiles | Where-Object { $_.Name -eq $script:ActiveProfileName } | Select-Object -First 1
+    $outN = if ($ap -and $ap.AudioOutputName) { $ap.AudioOutputName } elseif ($script:DefaultAudio.OutputName) { "$($script:DefaultAudio.OutputName) (main default)" } else { "(not managed)" }
+    $inN  = if ($ap -and $ap.AudioInputName) { $ap.AudioInputName } elseif ($script:DefaultAudio.InputName) { "$($script:DefaultAudio.InputName) (main default)" } else { "(not managed)" }
+    $ui.DashAudio.Text = "Audio:  output $outN    |    input $inN"
+
+    # ----- Profiles table -----
+    $lv = $ui.DashProfiles
+    $lv.BeginUpdate()
+    try {
+        while ($lv.Items.Count -gt $script:Profiles.Count) { $lv.Items.RemoveAt($lv.Items.Count - 1) }
+        for ($i = 0; $i -lt $script:Profiles.Count; $i++) {
+            $p = $script:Profiles[$i]
+            if ($i -ge $lv.Items.Count) {
+                $it = New-Object System.Windows.Forms.ListViewItem('')
+                for ($c = 0; $c -lt 6; $c++) { [void]$it.SubItems.Add('') }
+                $it.UseItemStyleForSubItems = $false
+                [void]$lv.Items.Add($it)
+            }
+            $it = $lv.Items[$i]
+            $trig = @(Get-ProcessNamesFromPaths $p.TriggerExes | Where-Object { $running.Contains($_) })
+            if ($script:ActiveProfileName -eq $p.Name) {
+                $status = if ($script:ManualOverrideName -eq $p.Name) { 'Active (manual)' } else { 'Active' }
+                $color = if ($script:ManualOverrideName -eq $p.Name) { $T.Accent } else { $T.Ok }
+            } elseif ($trig.Count -gt 0) { $status = 'Trigger running'; $color = $T.Warn }
+            else { $status = 'Idle'; $color = $T.Muted }
+            $ids = @($p.DeviceIds)
+            $ctl = if ($null -eq $script:DeviceCache) { "?/$($ids.Count)" } else {
+                $conn = @($ids | Where-Object { $id = $_; $script:DeviceCache | Where-Object { $_ -and ([string]$_.InstanceId) -ieq $id } }).Count
+                "$conn/$($ids.Count)"
+            }
+            $st = if ($script:ProfileStats.ContainsKey($p.Name)) { $script:ProfileStats[$p.Name] } else { $null }
+            $vals = @(
+                [string]$p.Name,
+                $status,
+                $ctl,
+                $(if ($trig.Count -gt 0) { ($trig | ForEach-Object { "$_.exe" }) -join ', ' } else { '-' }),
+                [string]$(if ($st) { $st.Activations } else { 0 }),
+                (Format-Duration (Get-ProfileActiveSeconds $p.Name)),
+                $(if ($script:ActiveProfileName -eq $p.Name) { 'now' } elseif ($st) { Format-Ago $st.LastActive } else { 'never' })
+            )
+            for ($c = 0; $c -lt $vals.Count; $c++) { if ($it.SubItems[$c].Text -ne $vals[$c]) { $it.SubItems[$c].Text = $vals[$c] } }
+            $it.SubItems[1].ForeColor = $color
+        }
+    } finally { $lv.EndUpdate() }
+
+    # ----- Recent activity (from the log) -----
+    if (-not $ui.DashLogTime -or ($now - $ui.DashLogTime).TotalSeconds -ge 3) {
+        $ui.DashLogTime = $now
+        $lines = @()
+        if (Test-Path -LiteralPath $script:LogPath) {
+            try { $lines = @(Get-Content -LiteralPath $script:LogPath -Tail 80 -ErrorAction Stop | Where-Object { $_ -notmatch '\[DEBUG\]' }) } catch { }
+        }
+        [array]::Reverse($lines)
+        $lines = @($lines | Select-Object -First 40 | ForEach-Object { $_ -replace '^\d{4}-\d{2}-\d{2} (\d{2}:\d{2}:\d{2})\s+\[INFO \]\s+', '$1   ' })
+        $key = $lines -join "`n"
+        if ($key -ne $ui.DashLogKey) {
+            $ui.DashLogKey = $key
+            $ui.DashActivity.BeginUpdate()
+            $ui.DashActivity.Items.Clear()
+            foreach ($l in $lines) { [void]$ui.DashActivity.Items.Add($l) }
+            if ($lines.Count -eq 0) { [void]$ui.DashActivity.Items.Add('(Nothing logged yet, or logging is set to Disabled.)') }
+            $ui.DashActivity.EndUpdate()
+        }
+    }
+    Update-DashActivateButton
+}
+
 # ---------- Controller Test tab ----------
 function Get-JoyLabel($Dev) {
     $name = [string]$Dev.Name
@@ -5373,9 +5632,27 @@ function Fill-JoyProfileCombo {
     } finally { $ui.JoySuppress = $false }
 }
 
+# Shows "Activate 'X'" when the chosen profile isn't active (its controllers are disabled), or "Release" when it's on manually
+function Update-JoyActivateButton($Prof) {
+    $ui = $script:UI
+    $b = $ui.BtnJoyActivate
+    if (-not $ui.JoyAll.Checked -or -not $ui.JoyRunning -or -not $Prof) { $b.Visible = $false; return }
+    if ($script:ManualOverrideName -eq $Prof.Name) {
+        $b.Text = "Release '$($Prof.Name)'"; $b.Tag = 'release'; $b.Visible = $true
+        $b.BackColor = [System.Drawing.SystemColors]::Control; $b.ForeColor = [System.Drawing.SystemColors]::ControlText; $b.FlatStyle = 'Standard'
+    } elseif ($script:ActiveProfileName -ne $Prof.Name) {
+        $b.Text = "Activate '$($Prof.Name)'"; $b.Tag = 'activate'; $b.Visible = $true
+        $b.FlatStyle = 'Flat'; $b.BackColor = $script:Theme.Accent; $b.ForeColor = [System.Drawing.Color]::White
+    } else {
+        $b.Visible = $false   # already active automatically (a trigger program is running)
+    }
+}
+
 function Set-JoySelection {
     $ui = $script:UI
     $ui.JoyLastActive = $script:ActiveProfileName
+    $ui.JoyLastManual = $script:ManualOverrideName
+    $ui.BtnJoyActivate.Visible = $false
     if ($ui.JoyAll.Checked) {
         # Every controller of the chosen profile, in the profile's order
         $ui.JoyCombo.Enabled = $false
@@ -5393,7 +5670,14 @@ function Set-JoySelection {
                 }
             }
             $note = "Profile '$($prof.Name)': showing $($keys.Count) of $(@($prof.DeviceIds).Count) controller(s)."
-            if ($missing.Count -gt 0) { $note += "  Not sending input (unplugged or disabled): $($missing -join ', ')." }
+            if ($missing.Count -gt 0) {
+                if ($script:ActiveProfileName -ne $prof.Name) {
+                    $note += "  '$($prof.Name)' isn't active, so its controllers are disabled. Click Activate '$($prof.Name)' above to switch it on."
+                } else {
+                    $note += "  Not sending input (unplugged or disabled): $($missing -join ', ')."
+                }
+            }
+            Update-JoyActivateButton $prof
         } else {
             $note = if ($ui.JoyProfile.SelectedIndex -le 0) { 'No profile is active right now. Pick a profile from the list, or activate one.' } else { 'Pick a profile.' }
         }
@@ -5469,6 +5753,7 @@ function Update-JoyReaderUi {
         $ui.JoyView.DeviceKey = ''
         $ui.JoyView.EmptyText = 'The reader is stopped, so controllers are not being read. Click Start reader to begin again.'
         foreach ($c in @($ui.JoyCombo, $ui.BtnJoyRefresh, $ui.BtnJoyReset, $ui.BtnJoyRumble, $ui.JoyAll, $ui.JoyProfile)) { $c.Enabled = $false }
+        $ui.BtnJoyActivate.Visible = $false
         $ui.JoyView.Invalidate()
     }
 }
@@ -5534,7 +5819,7 @@ function Update-JoyEvents {
     $ui = $script:UI
     if (-not $ui.JoyRunning) { return }
     if ([JoyMonitor]::Version -ne $ui.JoyVersion) { Fill-JoyCombo }
-    elseif ($ui.JoyAll.Checked -and $ui.JoyProfile.SelectedIndex -le 0 -and $ui.JoyLastActive -ne $script:ActiveProfileName) { Set-JoySelection }
+    elseif ($ui.JoyAll.Checked -and ($ui.JoyLastActive -ne $script:ActiveProfileName -or $ui.JoyLastManual -ne $script:ManualOverrideName)) { Set-JoySelection }
     $lines = [System.Collections.Generic.List[string]]::new()
     foreach ($raw in [JoyMonitor]::DrainEvents()) {
         $tab = ([string]$raw).IndexOf("`t")
@@ -5573,7 +5858,7 @@ function Initialize-ManagerWindow {
     $ui.PlanCache = $null; $ui.TweaksLoaded = $false
     $ui.JoyRunning = $false; $ui.JoyViewing = $false; $ui.JoyUserStopped = $false; $ui.JoySuppress = $false; $ui.JoyVersion = -1; $ui.JoyWantInstance = $null
     $ui.JoyComboKeys = [System.Collections.ArrayList]::new()
-    $ui.JoyShownKeys = @(); $ui.JoyLastActive = $null
+    $ui.JoyShownKeys = @(); $ui.JoyLastActive = $null; $ui.JoyLastManual = $null
     $ui.SuppressTweak = $false; $ui.TweakBusy = $false; $ui.TweakDblClick = $false
 
     $W = 1104; $H = 616   # usable tab-page size at the default window size; anchors handle resizing
@@ -5625,6 +5910,7 @@ function Initialize-ManagerWindow {
     $tabs = New-Object System.Windows.Forms.TabControl
     $ui.Tabs = $tabs
     $tabs.Dock = 'Fill'; $tabs.Padding = UiPt 14 6
+    $pgDash = New-Object System.Windows.Forms.TabPage('Dashboard');       $pgDash.Name = 'Dashboard'
     $pgProf = New-Object System.Windows.Forms.TabPage('Profiles');        $pgProf.Name = 'Profiles'
     $pgDev  = New-Object System.Windows.Forms.TabPage('Devices');         $pgDev.Name = 'Devices'
     $pgTest = New-Object System.Windows.Forms.TabPage('Controller Test'); $pgTest.Name = 'Test'
@@ -5632,7 +5918,7 @@ function Initialize-ManagerWindow {
     $pgMic  = New-Object System.Windows.Forms.TabPage('Mic Hotkeys');     $pgMic.Name = 'Mic'
     $pgTw   = New-Object System.Windows.Forms.TabPage('Tweaks');          $pgTw.Name = 'Tweaks'
     $pgLog  = New-Object System.Windows.Forms.TabPage('Log');             $pgLog.Name = 'Log'
-    foreach ($pg in @($pgProf, $pgDev, $pgTest, $pgAud, $pgMic, $pgTw, $pgLog)) { $pg.UseVisualStyleBackColor = $true; [void]$tabs.TabPages.Add($pg) }
+    foreach ($pg in @($pgDash, $pgProf, $pgDev, $pgTest, $pgAud, $pgMic, $pgTw, $pgLog)) { $pg.UseVisualStyleBackColor = $true; [void]$tabs.TabPages.Add($pg) }
 
     $f.Controls.Add($tabs); $f.Controls.Add($strip); $f.Controls.Add($hdr)
     $tabs.BringToFront()
@@ -5643,6 +5929,36 @@ function Initialize-ManagerWindow {
     $cProf = New-UiCanvas $W $H; $cDev = New-UiCanvas $W $H; $cAud = New-UiCanvas $W $H
     $cMic = New-UiCanvas $W $H;  $cTw = New-UiCanvas $W $H;  $cLog = New-UiCanvas $W $H
     $cTest = New-UiCanvas $W $H
+    $cDash = New-UiCanvas $W $H
+
+    # ================= Dashboard tab =================
+    $cw = [int](($W - 24 - 36) / 4)
+    $ui.CardProfile = New-DashCard $cDash 'Active profile' 12 12 $cw 104
+    $ui.CardCtl     = New-DashCard $cDash 'Controllers' (24 + $cw) 12 $cw 104
+    $ui.CardMic     = New-DashCard $cDash 'Mic hotkeys' (36 + 2 * $cw) 12 $cw 104
+    $ui.CardSys     = New-DashCard $cDash 'Power and tweaks' (48 + 3 * $cw) 12 $cw 104
+    $ui.DashAudio = New-UiLabel '' 12 124 ($W - 24) 20 'Top,Left,Right'
+    $ui.DashAudio.ForeColor = $script:Theme.Muted
+    $lqa = New-UiLabel 'Profile:' 12 156 52 20
+    $ui.DashProfile = New-Object System.Windows.Forms.ComboBox
+    $ui.DashProfile.DropDownStyle = 'DropDownList'; $ui.DashProfile.Location = UiPt 66 153; $ui.DashProfile.Size = UiSz 200 24
+    $ui.BtnDashActivate = New-UiButton 'Activate (manual)' 272 150 170 30 'Top,Left' $true
+    $ui.BtnDashPause = New-UiButton 'Pause poller' 450 150 116 30
+    $ui.BtnDashScan = New-UiButton 'Rescan devices' 572 150 126 30
+    $ui.BtnDashTest = New-UiButton 'Controller test' 704 150 126 30
+    $ui.BtnDashUpdate = New-UiButton 'Check for updates' 836 150 140 30
+    $lpt = New-UiLabel 'Profiles' 12 192 300 20
+    $lpt.Font = $ui.FontBold
+    $ui.DashProfiles = New-UiListView 12 214 680 ($H - 226) @('Profile', 120, 'Status', 110, 'Controllers', 80, 'Trigger running', 130, 'Activations', 80, 'Time active', 80, 'Last active', 110) $false 'Top,Bottom,Left,Right'
+    $ui.DashProfiles.MultiSelect = $false
+    $lra = New-UiLabel 'Recent activity' 704 192 300 20 'Top,Right'
+    $lra.Font = $ui.FontBold
+    $ui.DashActivity = New-Object System.Windows.Forms.ListBox
+    $ui.DashActivity.Location = UiPt 704 214; $ui.DashActivity.Size = UiSz ($W - 716) ($H - 226); $ui.DashActivity.Anchor = 'Top,Bottom,Right'
+    $ui.DashActivity.IntegralHeight = $false; $ui.DashActivity.HorizontalScrollbar = $true; $ui.DashActivity.Font = $ui.FontSmall
+    $cDash.Controls.AddRange(@($ui.DashAudio, $lqa, $ui.DashProfile, $ui.BtnDashActivate, $ui.BtnDashPause, $ui.BtnDashScan, $ui.BtnDashTest, $ui.BtnDashUpdate, $lpt, $ui.DashProfiles, $lra, $ui.DashActivity))
+    $ui.DashTimer = New-Object System.Windows.Forms.Timer
+    $ui.DashTimer.Interval = 1500
 
     # ================= Profiles tab =================
     $l1 = New-UiLabel 'PROFILES' 12 12 262 18
@@ -5792,8 +6108,10 @@ function Initialize-ManagerWindow {
     $ui.JoyAll.Text = 'Display all joystick axes enabled for this profile:'; $ui.JoyAll.Location = UiPt 12 47; $ui.JoyAll.Size = UiSz 330 22
     $ui.JoyProfile = New-Object System.Windows.Forms.ComboBox
     $ui.JoyProfile.DropDownStyle = 'DropDownList'; $ui.JoyProfile.Location = UiPt 346 45; $ui.JoyProfile.Size = UiSz 260 24
-    $ui.BtnJoyReader = New-UiButton 'Stop reader' 622 42 120 30
-    $ui.JoyReaderState = New-UiLabel 'Reader: not started' 752 48 340 20
+    $ui.BtnJoyActivate = New-UiButton 'Activate profile' 614 42 180 30 'Top,Left' $true
+    $ui.BtnJoyActivate.Visible = $false
+    $ui.BtnJoyReader = New-UiButton 'Stop reader' 802 42 110 30
+    $ui.JoyReaderState = New-UiLabel 'Reader: not started' 920 48 172 20
     $ui.JoyReaderState.Font = $ui.FontBold; $ui.JoyReaderState.ForeColor = $script:Theme.Muted
     $jh = New-UiLabel "Reads controllers directly, so it keeps working while a game has focus. Controllers disabled by the active profile won't appear. Xbox-style controllers also get a rumble test." 12 78 ($W - 24) 20 'Top,Left,Right'
     $jh.ForeColor = $script:Theme.Muted
@@ -5808,7 +6126,7 @@ function Initialize-ManagerWindow {
     $ui.JoyEvents.IntegralHeight = $false; $ui.JoyEvents.HorizontalScrollbar = $true; $ui.JoyEvents.Font = $ui.FontSmall
     $ui.BtnJoyClear = New-UiButton 'Clear' ($W - 12 - $evW) ($H - 40) 90 30 'Bottom,Right'
     $ui.BtnJoyCopy = New-UiButton 'Copy events' ($W - 12 - $evW + 96) ($H - 40) 110 30 'Bottom,Right'
-    $cTest.Controls.AddRange(@($ui.JoyCombo, $ui.BtnJoyRefresh, $ui.BtnJoyReset, $ui.BtnJoyRumble, $ui.JoyKeys, $ui.JoyAll, $ui.JoyProfile, $ui.BtnJoyReader, $ui.JoyReaderState, $jh, $ui.JoyPanel, $lje, $ui.JoyEvents, $ui.BtnJoyClear, $ui.BtnJoyCopy))
+    $cTest.Controls.AddRange(@($ui.JoyCombo, $ui.BtnJoyRefresh, $ui.BtnJoyReset, $ui.BtnJoyRumble, $ui.JoyKeys, $ui.JoyAll, $ui.JoyProfile, $ui.BtnJoyActivate, $ui.BtnJoyReader, $ui.JoyReaderState, $jh, $ui.JoyPanel, $lje, $ui.JoyEvents, $ui.BtnJoyClear, $ui.BtnJoyCopy))
     if ($script:JoyAvailable) {
         $ui.JoyView = New-Object JoystickView
         $ui.JoyView.Dock = 'Top'; $ui.JoyView.Height = 400; $ui.JoyView.Font = $ui.Font
@@ -5888,7 +6206,7 @@ function Initialize-ManagerWindow {
     $ui.LogTimer.Interval = 2000
 
     # Dock every canvas into its page now that all controls are placed
-    foreach ($pair in @(@($pgProf, $cProf), @($pgDev, $cDev), @($pgTest, $cTest), @($pgAud, $cAud), @($pgMic, $cMic), @($pgTw, $cTw), @($pgLog, $cLog), @($pc, $cPc), @($pau, $cPau), @($pp, $cPp))) {
+    foreach ($pair in @(@($pgDash, $cDash), @($pgProf, $cProf), @($pgDev, $cDev), @($pgTest, $cTest), @($pgAud, $cAud), @($pgMic, $cMic), @($pgTw, $cTw), @($pgLog, $cLog), @($pc, $cPc), @($pau, $cPau), @($pp, $cPp))) {
         Attach-UiCanvas $pair[0] $pair[1]
     }
 
@@ -5913,6 +6231,8 @@ function Show-Manager([string]$Tab = '') {
         Refresh-ProfileList
         Update-ManagerHeader
         $script:UI.LogTimer.Start()
+        $script:UI.DashTimer.Start()
+        if ($script:UI.Tabs.SelectedTab.Name -eq 'Dashboard') { Fill-DashProfileCombo; Update-Dashboard }
         if ($script:UI.Tabs.SelectedTab.Name -eq 'Test') { Start-JoyTest }
         if ($null -eq $script:DeviceCache -and -not $script:UI.ScanRunning) { Request-DeviceScan $false }
     } catch {
@@ -5955,6 +6275,10 @@ function Rename-ProfileFromUi {
     }
     if ($script:ActiveProfileName -eq $p.Name) { $script:ActiveProfileName = $name }
     if ($script:ManualOverrideName -eq $p.Name) { $script:ManualOverrideName = $name }
+    if ($script:ProfileStats.ContainsKey($p.Name)) {
+        $script:ProfileStats[$name] = $script:ProfileStats[$p.Name]
+        $script:ProfileStats.Remove($p.Name)
+    }
     Write-Log "Renamed profile '$($p.Name)' to '$name'."
     $p.Name = $name
     Save-Config
@@ -5973,6 +6297,7 @@ function Remove-ProfileFromUi {
     if ($script:ManualOverrideName -eq $p.Name) { $script:ManualOverrideName = '' }
     if ($script:ActiveProfileName -eq $p.Name) { Apply-ProfileState -TargetProfileName '' }
     [void]$script:Profiles.Remove($p)
+    $script:ProfileStats.Remove($p.Name)
     $script:UI.CtlDirty = $false
     Save-Config
     Write-Log "Deleted profile '$($p.Name)' (manager)."
@@ -6089,6 +6414,7 @@ function Register-ManagerEvents {
             Stop-JoyTest
             $script:UI.Form.Hide()
             $script:UI.LogTimer.Stop()
+            $script:UI.DashTimer.Stop()
         }
     })
 
@@ -6104,6 +6430,7 @@ function Register-ManagerEvents {
         $name = $script:UI.Tabs.SelectedTab.Name
         if ($name -eq 'Test') { Start-JoyTest } else { Suspend-JoyTest }
         switch ($name) {
+            'Dashboard' { Fill-DashProfileCombo; Update-Dashboard }
             'Devices' { if ($null -eq $script:DeviceCache) { Request-DeviceScan $script:UI.DevAllHid.Checked } else { Fill-DeviceList } }
             'Audio'   { Fill-MainAudio }
             'Mic'     { Fill-MicProfileList; Update-MicTab }
@@ -6358,12 +6685,76 @@ function Register-ManagerEvents {
         }
     })
 
+    # ----- Dashboard tab -----
+    $ui.DashTimer.Add_Tick({
+        $u = $script:UI
+        if ($u.Form.Visible -and $u.Tabs.SelectedTab.Name -eq 'Dashboard') {
+            try { Update-Dashboard } catch { Write-Log "Dashboard update error: $($_.Exception.Message)" 'Debug' }
+        }
+    })
+    $ui.DashProfile.Add_SelectedIndexChanged({ Update-DashActivateButton })
+    $ui.BtnDashActivate.Add_Click({
+        $name = [string]$script:UI.DashProfile.SelectedItem
+        if (-not $name) { return }
+        if ($script:ManualOverrideName -eq $name) {
+            $script:ManualOverrideName = ''
+            Write-Log "Manual override disabled for '$name'."
+            Check-Pollers
+        } else {
+            $script:ManualOverrideName = $name
+            Write-Log "Manual override enabled for '$name'."
+            Set-Busy "Activating '$name'..."
+            try { Apply-ProfileState -TargetProfileName $name -ForceReapply $true } finally { Clear-Busy "'$name' is active (manual)." }
+        }
+        Update-Tooltip
+        Rebuild-ContextMenu
+        Update-Dashboard
+    })
+    $ui.BtnDashPause.Add_Click({
+        $script:IsPaused = -not $script:IsPaused
+        Write-Log $(if ($script:IsPaused) { 'Polling paused by user.' } else { 'Polling resumed by user.' })
+        Update-Tooltip
+        Rebuild-ContextMenu
+        Update-Dashboard
+    })
+    $ui.BtnDashScan.Add_Click({ Request-DeviceScan ($script:UI.CtlAllHid.Checked -or $script:UI.DevAllHid.Checked) })
+    $ui.BtnDashTest.Add_Click({ $script:UI.Tabs.SelectedTab = $script:UI.Tabs.TabPages['Test'] })
+    $ui.BtnDashUpdate.Add_Click({ Check-ForUpdate $false; Update-Dashboard })
+    $ui.DashProfiles.Add_DoubleClick({
+        # Double-click a profile: open it on the Profiles tab
+        if ($script:UI.DashProfiles.SelectedIndices.Count -eq 0) { return }
+        $i = $script:UI.DashProfiles.SelectedIndices[0]
+        if ($i -lt $script:Profiles.Count) {
+            $script:UI.Tabs.SelectedTab = $script:UI.Tabs.TabPages['Profiles']
+            $script:UI.ProfileList.SelectedIndex = $i
+        }
+    })
+
     # ----- Controller Test tab -----
     $ui.JoyTimer.Add_Tick({ try { Update-JoyEvents } catch { Write-Log "Controller test update error: $($_.Exception.Message)" 'Debug' } })
     $ui.JoyCombo.Add_SelectedIndexChanged({ if (-not $script:UI.JoySuppress -and $script:JoyAvailable) { Set-JoySelection } })
     $ui.BtnJoyRefresh.Add_Click({
         Stop-JoyTest
         Start-JoyTest -Force
+    })
+    $ui.BtnJoyActivate.Add_Click({
+        $prof = Get-JoyTargetProfile
+        if (-not $prof) { return }
+        if ([string]$script:UI.BtnJoyActivate.Tag -eq 'release') {
+            $script:ManualOverrideName = ''
+            Write-Log "Manual override disabled for '$($prof.Name)' (Controller Test)."
+            Check-Pollers
+            $script:UI.StatusText.Text = "Released '$($prof.Name)'. Profiles switch automatically again."
+        } else {
+            $script:ManualOverrideName = $prof.Name
+            Write-Log "Manual override enabled for '$($prof.Name)' (Controller Test)."
+            Set-Busy "Activating '$($prof.Name)' and enabling its controllers..."
+            try { Apply-ProfileState -TargetProfileName $prof.Name -ForceReapply $true }
+            finally { Clear-Busy "'$($prof.Name)' is active (manual). Its controllers appear here as Windows finishes enabling them." }
+        }
+        Update-Tooltip
+        Rebuild-ContextMenu
+        Set-JoySelection
     })
     $ui.BtnJoyReader.Add_Click({
         if ($script:UI.JoyRunning) {
