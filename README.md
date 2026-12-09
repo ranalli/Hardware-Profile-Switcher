@@ -2,9 +2,15 @@
 
 A lightweight Windows system tray utility that automatically manages custom HID game controller profiles (such as VIRPIL, Simucube, or Heusinkveld setups), companion apps (such as **JoyToKey**, **SimHub**, or **VoiceAttack**), Windows default audio devices, and microphone hotkeys based on which trigger executables are running.
 
-**Current version: 6.0.0**
+**Current version: 6.1.0**
 
 ## Features
+
+- **Manager window (new in 6.1):** One window to create and manage everything, with tabs for Profiles, Devices, Audio, Mic Hotkeys, Tweaks, and Log. Device scans run in the background with progress bars, so the window stays responsive.
+- **Controller order (new in 6.1):** A profile can re-enable its controllers one at a time in an order you choose when it activates. Games and `joy.cpl` generally number controllers in the order they appear, so this keeps your stick, throttle, and pedals in the same slots.
+- **Per-profile performance options (new in 6.1):** While a profile is active: switch power plan, turn off USB selective suspend, turn off mouse acceleration, flush DNS, raise the game's process priority, and close background apps (restarting them afterwards). Everything is put back when the profile ends.
+- **System-wide tweaks (new in 6.1):** Well-known gaming and network tweaks with one-click apply and revert. Original values are backed up first.
+- **Profile tools (new in 6.1):** Duplicate, rename, reorder (priority), import/export, and notifications when the active profile changes.
 
 - **Automated profile management:** Polls running processes every 3 seconds. When a profile's trigger executable (`.exe`) is running, the script enables that profile's HID game controllers, disables the other managed controllers, and launches its secondary apps. When the trigger closes, the profile is deactivated and its secondary apps are closed.
 - **Audio device switching:** Each profile can set the Windows default **output** (playback) and **input** (recording) device. A **main default** output/input is restored whenever no trigger executable is running and no profile is active.
@@ -19,13 +25,13 @@ A lightweight Windows system tray utility that automatically manages custom HID 
 
 ## Quick Start
 
-### Option 1: Run directly from PowerShell (Click the copy button next to the code below, paste into Powershell or Terminal, and press enter.)
+### Option 1: Run directly from PowerShell
 ```powershell
 Start-Process powershell -WindowStyle Hidden -ArgumentList '-NoProfile -ExecutionPolicy Bypass -Command "irm ''https://raw.githubusercontent.com/ranalli/Hardware-Profile-Switcher/refs/heads/main/ControllerProfileMonitor.ps1'' | iex"'
 ```
 Accept the UAC prompt. Avoid launching this through `Win + R`, which is more likely to trigger antivirus warnings.
 
-### Option 2: Local script (antivirus-friendly) (Click the copy button next to the code below, paste into Powershell or Terminal, and press enter.)
+### Option 2: Local script (antivirus-friendly)
 ```powershell
 $dir = Join-Path $env:LOCALAPPDATA 'SCMonitor'
 New-Item -ItemType Directory -Path $dir -Force | Out-Null
@@ -59,17 +65,44 @@ If you later launch a same-or-newer version from somewhere else (for example `Do
 
 ## Usage
 
+### Manager window
+
+Double-click the tray icon, or right-click it and choose **Open Manager...**. Closing the window keeps the app running in the tray.
+
+The header shows the active profile and the mic state, with **Pause poller** and **Settings** buttons. The status bar at the bottom shows what the app is doing, with a progress bar during slow tasks.
+
+| Tab | What it's for |
+|---|---|
+| **Profiles** | Create, duplicate, rename, delete, reorder, import and export profiles, or activate one manually. The profile nearest the top wins when several trigger programs run. Each profile has four pages, described below. |
+| **Devices** | All connected game controllers (optionally every USB HID device) with status, VID/PID, and which profiles use them. Enable or disable devices, copy instance IDs, and open Game Controllers (`joy.cpl`) or Device Manager. |
+| **Audio** | The main default output and input, plus every connected audio device and where it is used. |
+| **Mic Hotkeys** | A large LIVE / MUTED / OFF indicator, the global mic hotkey settings, a suspend switch, and each profile's mic hotkey mode. |
+| **Tweaks** | System-wide gaming and network tweaks. See [Tweaks](#tweaks). |
+| **Log** | The last 500 lines of the log, refreshed automatically, with the log level and a Clear button. |
+
+#### Profile pages
+
+| Page | What it does |
+|---|---|
+| **Controllers** | Tick the controllers the profile uses and put them in order with **Up** / **Down**. Optionally re-enable them one by one in that order whenever the profile activates, with an adjustable delay. **Apply order now** runs it straight away for the active profile. |
+| **Triggers & Apps** | **Trigger programs** turn the profile on. **Companion apps** start with it and close after. **Close while active** closes background apps when it starts, and can restart them when it ends. Add programs by file or by picking from what is running now. |
+| **Audio & Mic** | Default output and input while the profile is active, and its mic hotkeys. |
+| **Performance** | Power plan, USB selective suspend off, mouse acceleration off, DNS flush, and the trigger programs' priority. |
+
+### Tray menu
+
 Right-click the tray icon to access:
 
 | Menu item | What it does |
 |---|---|
+| **Open Manager...** | Opens the manager window (also double-click the icon). |
 | **Enable '*Profile*' Profile (Manual)** | Forces a profile on, overriding automatic detection. Click again to return to automatic mode. |
 | **+ Create New Profile...** | Wizard: controllers, trigger executables, secondary apps, optional audio devices, and optional profile-specific mic hotkeys. |
 | **Manage Profiles** | Per profile: select controllers, set audio devices, set mic hotkeys, add/remove trigger executables, add/remove secondary apps, or delete the profile. |
 | **Main Default Audio Devices...** | Sets the output/input Windows returns to when no profile is active. |
 | **Mic Hotkeys** | Shows the current status, opens **Global Mic Hotkey Settings...**, and has **Suspend Mic Hotkeys**, which unmutes all controlled inputs until you turn it off. |
 | **Pause Poller** | Temporarily stops automatic switching. |
-| **Settings...** | Launch at Startup, update options, **Check for Updates...**, installed version, log level, and **Open config and logs folder**. See [Settings](#settings). |
+| **Settings...** | Profile change notifications, Launch at Startup, update options, **Check for Updates...**, installed version, log level, and **Open config and logs folder**. See [Settings](#settings). |
 | **Exit** | Returns to the idle state and closes the app. |
 
 The tray tooltip shows the active profile and, while mic hotkeys are on, whether the mic is **LIVE** or **MUTED**.
@@ -113,6 +146,7 @@ Pick the inputs to control, one or more hotkeys, and a hotkey mode:
 | **Check for updates at startup** | Checks GitHub once, 15 seconds after launch. |
 | **Install updates automatically** | Lets the startup check install a newer version without asking. Available only when update checks are on. |
 | **Check for Updates...** | Checks now and shows the result. The installed version is shown next to it. |
+| **Show a notification when the active profile changes** | A tray notification each time a profile turns on or off. On by default. |
 | **Logging** | **Disabled**: no log is written. **Info**: what the app does (profiles, devices, audio, mic hotkeys, updates). **Debug**: Info plus detailed diagnostics. |
 | **Open config and logs folder** | Opens `%LOCALAPPDATA%\SCMonitor` with `profiles_config.json` selected. |
 
@@ -122,6 +156,47 @@ Pick the inputs to control, one or more hotkeys, and a hotkey mode:
 - If a newer version is found and passes a PowerShell syntax check, the app asks before installing. It then replaces the copy it is running from (and the installed copy, if different) and restarts itself.
 - The startup check only shows a message if an update is available. Errors are written to the log.
 - With **Install updates automatically** on, the startup check installs without asking and restarts. If a profile is active at that moment, the update is postponed to the next start so your session isn't interrupted. A manual **Check for Updates...** always asks first.
+
+### Controller order
+
+Windows can't renumber a device directly. Instead, the app disables the profile's ticked controllers, then enables them one at a time, top to bottom, waiting the set delay between each (750 ms by default). Most games, and the Game Controllers control panel, number controllers in the order they appear, so this sets that order.
+
+- Turn it on per profile on the **Controllers** page, then **Save controllers**.
+- Check the result in **Game Controllers...** (`joy.cpl`) or in the game. If a controller still lands in the wrong slot, increase the delay.
+- Some games keep their own device list keyed by device ID and ignore order. Those games are unaffected, for better or worse.
+- Ordering happens each time the profile activates, so the controllers briefly disconnect and reconnect at that moment.
+
+### Performance options
+
+Set on each profile's **Performance** page and **Triggers & Apps** page. They apply when the profile activates and are put back when it ends:
+
+| Option | Effect |
+|---|---|
+| **Power plan** | Switches to the chosen plan, then back to the previous one. |
+| **USB selective suspend off** | Stops Windows powering down idle USB ports on the active plan, a common cause of controllers dropping out. |
+| **Mouse acceleration off** | Turns off *Enhance pointer precision*. |
+| **Flush DNS** | Clears the DNS cache when the profile starts. |
+| **Trigger program priority** | Sets the game's process priority (Normal, Above normal, or High). |
+| **Close while active** | Closes the listed programs, and restarts them afterwards if you choose. |
+
+If the app is closed unexpectedly while a profile is active, these are put back the next time it starts.
+
+### Tweaks
+
+System-wide settings that stay in effect even when the app isn't running. Tick the ones you want and click **Apply ticked** or **Revert ticked**. The app saves the original values the first time you apply a tweak, and **Revert** restores them (or Windows' defaults if the tweak was applied some other way). **Create restore point** makes a Windows restore point first, if System Protection is on.
+
+| Tweak | What it changes | Takes effect |
+|---|---|---|
+| **Windows Game Mode on** | `AutoGameModeEnabled` / `AllowAutoGameMode` | Immediately |
+| **Xbox Game Bar background recording off** | `GameDVR_Enabled` / `AppCaptureEnabled` | After sign-out |
+| **Higher multimedia scheduling priority for games** | MMCSS *Games* task: Priority 6, Scheduling and SFIO High | After restart |
+| **Network throttling off** | `NetworkThrottlingIndex` = 0xFFFFFFFF, `SystemResponsiveness` = 10 | After restart |
+| **Nagle's algorithm off** | `TcpAckFrequency` / `TCPNoDelay` = 1 on connected adapters. Only affects games that use TCP. | After restart |
+| **USB selective suspend off** | Current power plan, plugged in and on battery | Immediately |
+| **Mouse acceleration off** | *Enhance pointer precision* | Immediately |
+| **Add the Ultimate Performance power plan** | Adds Windows' hidden plan so profiles can use it | Immediately |
+
+These are widely used tweaks, but results vary by system, and some (like Nagle) only matter for certain games. Apply them one at a time if you want to measure the difference.
 
 ## How It Works
 
@@ -135,7 +210,7 @@ Pick the inputs to control, one or more hotkeys, and a hotkey mode:
 
 Stored in `%LOCALAPPDATA%\SCMonitor\`:
 
-- **`profiles_config.json`:** Profiles (controller IDs, trigger and secondary executables, audio devices, mic hotkey settings), the main default audio devices, global mic hotkey settings, and app settings (first-run flag, update preferences, log level). Configs from v4 and v5 load unchanged; mic hotkeys start turned off and every profile starts on **Use global**.
+- **`profiles_config.json`:** Profiles (controller IDs and order, trigger and secondary executables, audio devices, mic hotkey settings, performance options), the main default audio devices, global mic hotkey settings, tweak backups, and app settings (first-run flag, update preferences, log level, notifications). Configs from v4 and v5 load unchanged; mic hotkeys start turned off and every profile starts on **Use global**.
 - **`service_log.txt`:** Activity log, reset when it exceeds 1 MB. Each line is tagged `[INFO ]` or `[DEBUG]`. Set the level in **Settings**.
 - **`ControllerProfileMonitor.ps1`:** Installed copy, created on first run. The Desktop shortcut, the startup task, and updates use this copy.
 - **`sc.png` / `sc.ico`** *(optional)*: Custom tray icon. Place it here or next to the script. Otherwise the script downloads a default icon or falls back to an embedded one.
