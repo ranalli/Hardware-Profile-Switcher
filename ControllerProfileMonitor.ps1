@@ -36,7 +36,7 @@
 #>
 
 # Bump this before publishing a new release: running copies compare it with the published script to detect updates.
-$script:AppVersion  = '6.2.2'
+$script:AppVersion  = '6.3.0'
 $script:AppName     = 'Controller Profile Monitor'
 # Published copy of this script, used by Check for Updates (and as the install source when run via irm | iex).
 $script:RepoScriptUrl = 'https://raw.githubusercontent.com/ranalli/Hardware-Profile-Switcher/refs/heads/main/ControllerProfileMonitor.ps1'
@@ -1870,6 +1870,64 @@ try {
     $script:JoyAvailable = $true
 } catch {
     $script:JoyError = ($_.Exception.Message -split "`n" | Select-Object -First 6) -join ' '
+}
+
+# ---------- Joystick ID probe (winmm): which of the 16 joystick IDs Windows can actually use ----------
+$script:JoyIdApiOk = $false
+try {
+    Add-Type -Language CSharp -IgnoreWarnings -ErrorAction Stop -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+
+public static class JoyIdProbe
+{
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    struct JOYCAPS
+    {
+        public ushort wMid; public ushort wPid;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)] public string szPname;
+        public uint wXmin, wXmax, wYmin, wYmax, wZmin, wZmax, wNumButtons, wPeriodMin, wPeriodMax;
+        public uint wRmin, wRmax, wUmin, wUmax, wVmin, wVmax, wCaps, wMaxAxes, wNumAxes, wMaxButtons;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)] public string szRegKey;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 260)] public string szOEMVxD;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    struct JOYINFOEX
+    {
+        public uint dwSize, dwFlags, dwXpos, dwYpos, dwZpos, dwRpos, dwUpos, dwVpos, dwButtons, dwButtonNumber, dwPOV, dwReserved1, dwReserved2;
+    }
+
+    [DllImport("winmm.dll", CharSet = CharSet.Unicode)] static extern int joyGetDevCapsW(int id, ref JOYCAPS caps, int size);
+    [DllImport("winmm.dll")] static extern int joyGetPosEx(int id, ref JOYINFOEX info);
+    [DllImport("winmm.dll")] static extern int joyConfigChanged(int flags);
+
+    // Result: 0 = working, 165 = no usable device at this ID, 167 = unplugged
+    public static int Probe(int id, out int vid, out int pid, out int axes, out int buttons)
+    {
+        vid = 0; pid = 0; axes = 0; buttons = 0;
+        JOYINFOEX info = new JOYINFOEX();
+        info.dwSize = (uint)Marshal.SizeOf(typeof(JOYINFOEX));
+        info.dwFlags = 255;
+        int r = joyGetPosEx(id, ref info);
+        JOYCAPS caps = new JOYCAPS();
+        if (joyGetDevCapsW(id, ref caps, Marshal.SizeOf(typeof(JOYCAPS))) == 0)
+        {
+            vid = caps.wMid; pid = caps.wPid; axes = (int)caps.wNumAxes; buttons = (int)caps.wNumButtons;
+        }
+        return r;
+    }
+
+    // Tells winmm / DirectInput the joystick table changed
+    public static void NotifyChanged()
+    {
+        try { joyConfigChanged(0); } catch { }
+    }
+}
+'@
+    $script:JoyIdApiOk = $true
+} catch {
+    $script:JoyIdApiError = $_.Exception.Message
 }
 
 # ---------- Paths & Logging ----------
@@ -3958,6 +4016,419 @@ function Clear-Busy([string]$Text = 'Ready') {
     }
 }
 
+# ---------- Joystick IDs: Windows' 16-slot table (joy.cpl "ID", DirectInput order, winmm IDs) ----------
+# Slot N in the registry = joy.cpl ID N = winmm ID N-1. Each slot is keyed by VID&PID only.
+$script:JoyTableKey  = 'System\CurrentControlSet\Control\MediaResources\Joystick\DINPUT.DLL\CurrentJoystickSettings'
+$script:JoyPropsBase = 'System\CurrentControlSet\Control\MediaProperties\PrivateProperties'
+$script:JoyBackupDir = Join-Path $script:AppDir 'Backups'
+
+function Get-RegHive([string]$Root) {
+    if ($Root -eq 'HKLM') { return [Microsoft.Win32.Registry]::LocalMachine }
+    return [Microsoft.Win32.Registry]::CurrentUser
+}
+
+# Registry roots that hold a joystick table (Windows 10/11 use HKCU; older setups may also have HKLM)
+function Get-JoyTableRoots {
+    $roots = @()
+    foreach ($r in @('HKCU', 'HKLM')) {
+        $k = (Get-RegHive $r).OpenSubKey($script:JoyTableKey)
+        if ($k) { $roots += $r; $k.Close() }
+    }
+    if ($roots.Count -eq 0) { $roots = @('HKCU') }
+    return $roots
+}
+
+# slot -> @{ OEMName; Values = @{ suffix -> @{ Kind; Data } } }
+function Read-JoyTable([string]$Root) {
+    $t = @{}
+    $k = (Get-RegHive $Root).OpenSubKey($script:JoyTableKey)
+    if (-not $k) { return $t }
+    try {
+        foreach ($n in $k.GetValueNames()) {
+            if ($n -notmatch '^Joystick(\d+)(\D.*)$') { continue }
+            $slot = [int]$Matches[1]; $suffix = $Matches[2]
+            if ($slot -lt 1 -or $slot -gt 16) { continue }
+            if (-not $t.ContainsKey($slot)) { $t[$slot] = @{ OEMName = ''; Values = @{} } }
+            $t[$slot].Values[$suffix] = @{ Kind = $k.GetValueKind($n); Data = $k.GetValue($n) }
+            if ($suffix -eq 'OEMName') { $t[$slot].OEMName = ([string]$k.GetValue($n)).ToUpperInvariant() }
+        }
+    } finally { $k.Close() }
+    return $t
+}
+
+function Clear-JoySlot([string]$Root, [int]$Slot) {
+    $k = (Get-RegHive $Root).OpenSubKey($script:JoyTableKey, $true)
+    if (-not $k) { return }
+    try {
+        foreach ($n in $k.GetValueNames()) {
+            if ($n -match '^Joystick(\d+)\D' -and [int]$Matches[1] -eq $Slot) { $k.DeleteValue($n, $false) }
+        }
+    } finally { $k.Close() }
+}
+
+function Write-JoySlot([string]$Root, [int]$Slot, $Entry) {
+    if (-not $Entry) { return }
+    $k = (Get-RegHive $Root).CreateSubKey($script:JoyTableKey)
+    try {
+        foreach ($suffix in $Entry.Values.Keys) {
+            $v = $Entry.Values[$suffix]
+            $k.SetValue("Joystick$Slot$suffix", $v.Data, $v.Kind)
+        }
+    } finally { $k.Close() }
+}
+
+# Exports the joystick table (and optionally DirectInput's per-device entries) to .reg files before any change
+function Backup-JoyRegistry([string]$Reason, [string[]]$VidPids = @()) {
+    if (-not (Test-Path -LiteralPath $script:JoyBackupDir)) { New-Item -ItemType Directory -Path $script:JoyBackupDir -Force | Out-Null }
+    $stamp = Get-Date -Format 'yyyyMMdd_HHmmss'
+    $files = @()
+    $keys = @()
+    foreach ($r in @('HKCU', 'HKLM')) { $keys += @{ Root = $r; Path = $script:JoyTableKey; Tag = "$($r)_JoystickIDs" } }
+    foreach ($vp in $VidPids) {
+        $keys += @{ Root = 'HKCU'; Path = "$($script:JoyPropsBase)\DirectInput\$vp"; Tag = "HKCU_DirectInput_$vp" }
+        $keys += @{ Root = 'HKCU'; Path = "$($script:JoyPropsBase)\Joystick\OEM\$vp"; Tag = "HKCU_OEM_$vp" }
+        $keys += @{ Root = 'HKLM'; Path = "$($script:JoyPropsBase)\Joystick\OEM\$vp"; Tag = "HKLM_OEM_$vp" }
+    }
+    foreach ($key in $keys) {
+        $k = (Get-RegHive $key.Root).OpenSubKey($key.Path)
+        if (-not $k) { continue }
+        $k.Close()
+        $file = Join-Path $script:JoyBackupDir ("{0}_{1}_{2}.reg" -f $stamp, ($Reason -replace '[^A-Za-z0-9]', ''), ($key.Tag -replace '[^A-Za-z0-9_]', '_'))
+        & reg.exe export "$($key.Root)\$($key.Path)" $file /y 2>&1 | Out-Null
+        if (Test-Path -LiteralPath $file) { $files += $file }
+    }
+    Write-Log "Joystick IDs: backed up $($files.Count) registry key(s) before '$Reason' to $($script:JoyBackupDir)."
+    return $files
+}
+
+function Get-OemDisplayName([string]$VidPid) {
+    foreach ($r in @('HKCU', 'HKLM')) {
+        $k = (Get-RegHive $r).OpenSubKey("$($script:JoyPropsBase)\Joystick\OEM\$VidPid")
+        if ($k) {
+            try { $n = [string]$k.GetValue('OEMName'); if ($n) { return $n } } finally { $k.Close() }
+        }
+    }
+    return ''
+}
+
+# One row per ID slot (1-16) plus rows for connected controllers that have no ID
+function Get-JoyIdRows {
+    $roots = @(Get-JoyTableRoots)
+    $table = Read-JoyTable $roots[0]
+    $games = @($script:DeviceCache | Where-Object { $_ -and $_.IsGameController })
+    $rows = [System.Collections.Generic.List[object]]::new()
+    $slotsByVp = @{}
+
+    for ($slot = 1; $slot -le 16; $slot++) {
+        $e = $table[$slot]
+        $oem = if ($e) { [string]$e.OEMName } else { '' }
+        $vid = 0; $pv = 0; $axes = 0; $btns = 0
+        $r = if ($script:JoyIdApiOk) { [JoyIdProbe]::Probe($slot - 1, [ref]$vid, [ref]$pv, [ref]$axes, [ref]$btns) } else { -1 }
+        $found = @($games | Where-Object { ([string]$_.VidPid).ToUpperInvariant() -eq $oem })
+        $enabled = @($found | Where-Object { $_.Status -eq 'Enabled' })
+        if (-not $oem) {
+            $status = if ($r -eq 0) { 'In use (not in table)' } else { 'Empty' }
+            $kind = if ($r -eq 0) { 'Other' } else { 'Empty' }
+        } elseif ($r -eq 0) {
+            $status = 'OK'; $kind = 'OK'
+        } elseif ($enabled.Count -gt 0) {
+            $status = "BROKEN - connected, but Windows can't use this ID"; $kind = 'Broken'
+        } elseif ($found.Count -gt 0) {
+            $status = 'Reserved - controller disabled by a profile'; $kind = 'Reserved'
+        } else {
+            $status = 'Stale - controller not connected'; $kind = 'Stale'
+        }
+        $name = ''
+        if ($found.Count -gt 0) { $name = [string]$found[0].ActualProductName }
+        if (-not $name -and $oem) { $name = Get-OemDisplayName $oem }
+        if (-not $name -and $oem) { $name = '(unknown device)' }
+        $sees = if ($r -eq 0) { "$axes axes, $btns buttons" } elseif ($r -eq 167) { 'unplugged' } elseif ($r -eq 165) { 'nothing usable' } elseif ($r -lt 0) { '(not checked)' } else { "error $r" }
+        $users = (@($found | ForEach-Object { Get-DeviceUsers ([string]$_.InstanceId) } | Where-Object { $_ }) | Select-Object -Unique) -join ', '
+        if ($oem) {
+            if (-not $slotsByVp.ContainsKey($oem)) { $slotsByVp[$oem] = [System.Collections.Generic.List[int]]::new() }
+            $slotsByVp[$oem].Add($slot)
+        }
+        $rows.Add([pscustomobject]@{ Slot = $slot; VidPid = $oem; Kind = $kind; Status = $status; Name = $name; Sees = $sees; Users = $users; Devices = $found })
+    }
+
+    # Duplicates: more slots for a VID&PID than controllers of that type that are present
+    foreach ($vp in $slotsByVp.Keys) {
+        $present = @($games | Where-Object { ([string]$_.VidPid).ToUpperInvariant() -eq $vp }).Count
+        $slots = @($slotsByVp[$vp])
+        if ($slots.Count -le [Math]::Max(1, $present)) { continue }
+        $keep = [Math]::Max(1, $present)
+        # keep the working ones first, then the lowest numbers
+        $ordered = @($slots | Sort-Object @{ Expression = { if ($rows[$_ - 1].Kind -eq 'OK') { 0 } else { 1 } } }, @{ Expression = { $_ } })
+        foreach ($s in @($ordered | Select-Object -Skip $keep)) {
+            $row = $rows[$s - 1]
+            if ($row.Kind -ne 'OK') { $row.Kind = 'Duplicate'; $row.Status = 'Duplicate - extra ID for the same controller type' }
+        }
+    }
+
+    # Enabled controllers that have no ID at all
+    $counted = @{}
+    foreach ($g in @($games | Where-Object { $_.Status -eq 'Enabled' })) {
+        $vp = ([string]$g.VidPid).ToUpperInvariant()
+        if (-not $vp) { continue }
+        $counted[$vp] = 1 + [int]$counted[$vp]
+        $have = if ($slotsByVp.ContainsKey($vp)) { $slotsByVp[$vp].Count } else { 0 }
+        if ($counted[$vp] -gt $have) {
+            $rows.Add([pscustomobject]@{ Slot = 0; VidPid = $vp; Kind = 'Missing'; Status = 'NO ID - connected, but not in the table'; Name = [string]$g.ActualProductName; Sees = ''; Users = (Get-DeviceUsers ([string]$g.InstanceId)); Devices = @($g) })
+        }
+    }
+    return $rows
+}
+
+# Turns the given (enabled) controllers off and back on one at a time, so Windows re-registers them
+function Invoke-ControllerReconnect([object[]]$Devices, [int]$DelayMs = 1500, [string]$Why = 'Reconnecting controllers') {
+    $list = @($Devices | Where-Object { $_ -and $_.InstanceId })
+    if ($list.Count -eq 0) { return }
+    Set-Busy "$Why..."
+    try {
+        foreach ($d in $list) {
+            Disable-PnpDevice -InstanceId ([string]$d.InstanceId) -Confirm:$false -ErrorAction SilentlyContinue
+            [System.Windows.Forms.Application]::DoEvents()
+        }
+        Start-Sleep -Milliseconds 500
+        $n = 0
+        foreach ($d in $list) {
+            $n++
+            if ($script:UI) { $script:UI.StatusText.Text = "$Why ($n of $($list.Count)): $($d.ActualProductName)" }
+            Enable-PnpDevice -InstanceId ([string]$d.InstanceId) -Confirm:$false -ErrorAction SilentlyContinue
+            Write-Log "Joystick IDs: reconnected $($d.ActualProductName) ($($d.InstanceId))." 'Debug'
+            $until = [DateTime]::UtcNow.AddMilliseconds($DelayMs)
+            while ([DateTime]::UtcNow -lt $until) { [System.Windows.Forms.Application]::DoEvents(); Start-Sleep -Milliseconds 25 }
+        }
+        if ($script:JoyIdApiOk) { [JoyIdProbe]::NotifyChanged() }
+    } finally { Clear-Busy "$Why finished." }
+}
+
+# Runs a change with the poller held off (so it can't switch profiles mid-way)
+function Invoke-WithPollerHeld([scriptblock]$Work) {
+    $was = $script:InPoll
+    $script:InPoll = $true
+    try { & $Work } finally { $script:InPoll = $was }
+}
+
+# ---------- Joystick ID repair actions ----------
+function Get-PresentGameControllers([switch]$EnabledOnly) {
+    $g = @($script:DeviceCache | Where-Object { $_ -and $_.IsGameController })
+    if ($EnabledOnly) { $g = @($g | Where-Object { $_.Status -eq 'Enabled' }) }
+    return $g
+}
+
+function Confirm-Action([string]$Title, [string]$Text) {
+    $ans = [System.Windows.Forms.MessageBox]::Show($Text, "$($script:AppName) - $Title",
+        [System.Windows.Forms.MessageBoxButtons]::OKCancel, [System.Windows.Forms.MessageBoxIcon]::Warning)
+    return ($ans -eq [System.Windows.Forms.DialogResult]::OK)
+}
+
+# Puts the active profile's device / app state back after a repair touched controllers
+function Restore-ProfileDeviceState {
+    Apply-ProfileState -TargetProfileName $script:ActiveProfileName -ForceReapply $true
+}
+
+# Move a slot's entry to another ID (or swap the two)
+function Move-JoySlot([int]$From, [int]$To) {
+    if ($From -eq $To -or $From -lt 1 -or $To -lt 1 -or $From -gt 16 -or $To -gt 16) { return }
+    $roots = @(Get-JoyTableRoots)
+    $rows = @(Get-JoyIdRows)
+    $a = $rows | Where-Object { $_.Slot -eq $From } | Select-Object -First 1
+    $b = $rows | Where-Object { $_.Slot -eq $To } | Select-Object -First 1
+    $what = if ($b -and $b.VidPid) { "Swap ID $From ($($a.Name)) with ID $To ($($b.Name))" } else { "Move $($a.Name) from ID $From to ID $To" }
+    if (-not (Confirm-Action 'Joystick IDs' "$what?`n`nThe affected controllers reconnect briefly so Windows picks up the change. Games that saved bindings by ID may need those bindings checked.`n`nA backup is saved first.")) { return }
+    [void](Backup-JoyRegistry "move$From-$To")
+    Invoke-WithPollerHeld {
+        foreach ($root in $roots) {
+            $t = Read-JoyTable $root
+            $ea = $t[$From]; $eb = $t[$To]
+            Clear-JoySlot $root $From
+            Clear-JoySlot $root $To
+            if ($ea) { Write-JoySlot $root $To $ea }
+            if ($eb) { Write-JoySlot $root $From $eb }
+        }
+        Write-Log "Joystick IDs: $what."
+        $devs = @()
+        foreach ($row in @($a, $b)) { if ($row) { $devs += @($row.Devices | Where-Object { $_.Status -eq 'Enabled' }) } }
+        Invoke-ControllerReconnect $devs 1000 'Applying the new IDs'
+    }
+}
+
+function Clear-JoySlotFromUi([int]$Slot) {
+    $row = @(Get-JoyIdRows) | Where-Object { $_.Slot -eq $Slot } | Select-Object -First 1
+    if (-not $row -or -not $row.VidPid) { return }
+    if (-not (Confirm-Action 'Joystick IDs' "Clear ID $Slot ($($row.Name))?`n`nIf that controller is connected, it is reconnected and Windows gives it a fresh ID.`n`nA backup is saved first.")) { return }
+    [void](Backup-JoyRegistry "clear$Slot")
+    Invoke-WithPollerHeld {
+        foreach ($root in @(Get-JoyTableRoots)) { Clear-JoySlot $root $Slot }
+        Write-Log "Joystick IDs: cleared ID $Slot ($($row.Name))."
+        Invoke-ControllerReconnect @($row.Devices | Where-Object { $_.Status -eq 'Enabled' }) 1500 'Re-registering the controller'
+    }
+}
+
+# Automatic repair: clear broken / stale / duplicate IDs, then reconnect controllers that need an ID
+function Invoke-JoyIdFix {
+    $rows = @(Get-JoyIdRows)
+    $clear = @($rows | Where-Object { $_.Slot -gt 0 -and $_.Kind -in @('Broken', 'Stale', 'Duplicate') })
+    $missing = @($rows | Where-Object { $_.Kind -eq 'Missing' })
+    if ($clear.Count -eq 0 -and $missing.Count -eq 0) {
+        $msg = 'No problems found.'
+        if (@($rows | Where-Object { $_.Kind -eq 'Reserved' }).Count -gt 0) {
+            $msg += "`n`nSome IDs belong to controllers that a profile has disabled, so they can't be checked right now. Activate the profile that uses them, then check again."
+        }
+        [void][System.Windows.Forms.MessageBox]::Show($msg, "$($script:AppName) - Joystick IDs")
+        return
+    }
+    $plan = @()
+    foreach ($r in $clear) { $plan += "Clear ID $($r.Slot): $($r.Name) - $($r.Kind.ToLower())" }
+    $reconnect = @()
+    foreach ($r in @($clear | Where-Object { $_.Kind -eq 'Broken' }) + $missing) { $reconnect += @($r.Devices | Where-Object { $_.Status -eq 'Enabled' }) }
+    $reconnect = @($reconnect | Sort-Object InstanceId -Unique)
+    foreach ($d in $reconnect) { $plan += "Reconnect $($d.ActualProductName) so Windows gives it a fresh ID" }
+    if (-not (Confirm-Action 'Fix joystick IDs' "These changes will be made:`n`n- $($plan -join "`n- ")`n`nWorking IDs are left alone. A backup is saved first.")) { return }
+    [void](Backup-JoyRegistry 'fix' @($clear | ForEach-Object { $_.VidPid } | Select-Object -Unique))
+    Invoke-WithPollerHeld {
+        foreach ($root in @(Get-JoyTableRoots)) { foreach ($r in $clear) { Clear-JoySlot $root $r.Slot } }
+        Write-Log "Joystick IDs: fix cleared $($clear.Count) ID(s) and reconnects $($reconnect.Count) controller(s)."
+        Invoke-ControllerReconnect $reconnect 1500 'Re-registering controllers'
+    }
+}
+
+# Full rebuild: empty the table, then bring every controller back one by one in the current ID order
+function Invoke-JoyIdRebuild {
+    $rows = @(Get-JoyIdRows)
+    $all = @(Get-PresentGameControllers)
+    if ($all.Count -eq 0) { [void][System.Windows.Forms.MessageBox]::Show('No game controllers found. Rescan devices first.', $script:AppName); return }
+    # Order: controllers that already have a working ID keep their relative order, then everything else by name
+    $ordered = [System.Collections.Generic.List[object]]::new()
+    foreach ($r in @($rows | Where-Object { $_.Slot -gt 0 -and $_.VidPid } | Sort-Object Slot)) {
+        foreach ($d in @($r.Devices)) { if (-not ($ordered | Where-Object { $_.InstanceId -eq $d.InstanceId })) { $ordered.Add($d) } }
+    }
+    foreach ($d in @($all | Sort-Object ActualProductName)) { if (-not ($ordered | Where-Object { $_.InstanceId -eq $d.InstanceId })) { $ordered.Add($d) } }
+    $names = @($ordered | ForEach-Object { $_.ActualProductName })
+    $text = "Rebuild all joystick IDs?`n`nThe ID table is emptied, then every game controller is switched off and brought back one at a time, which takes about 2 seconds each. They get new IDs in this order:`n`n"
+    for ($i = 0; $i -lt $names.Count; $i++) { $text += "  ID $($i + 1): $($names[$i])`n" }
+    $text += "`nControllers that a profile keeps disabled are switched on briefly so they get an ID too, then your current profile state is put back. Games that saved bindings by ID may need those bindings checked. A backup is saved first."
+    if (-not (Confirm-Action 'Rebuild joystick IDs' $text)) { return }
+    [void](Backup-JoyRegistry 'rebuild')
+    Invoke-WithPollerHeld {
+        Set-Busy 'Rebuilding joystick IDs...'
+        try {
+            foreach ($d in $ordered) {
+                Disable-PnpDevice -InstanceId ([string]$d.InstanceId) -Confirm:$false -ErrorAction SilentlyContinue
+                [System.Windows.Forms.Application]::DoEvents()
+            }
+            foreach ($root in @(Get-JoyTableRoots)) { for ($s = 1; $s -le 16; $s++) { Clear-JoySlot $root $s } }
+            if ($script:JoyIdApiOk) { [JoyIdProbe]::NotifyChanged() }
+            Start-Sleep -Milliseconds 800
+            $n = 0
+            foreach ($d in $ordered) {
+                $n++
+                $script:UI.StatusText.Text = "Rebuilding joystick IDs ($n of $($ordered.Count)): $($d.ActualProductName)"
+                Enable-PnpDevice -InstanceId ([string]$d.InstanceId) -Confirm:$false -ErrorAction SilentlyContinue
+                $until = [DateTime]::UtcNow.AddMilliseconds(2000)
+                while ([DateTime]::UtcNow -lt $until) { [System.Windows.Forms.Application]::DoEvents(); Start-Sleep -Milliseconds 25 }
+            }
+            Write-Log "Joystick IDs: rebuilt the table for $($ordered.Count) controller(s): $($names -join ', ')."
+            Restore-ProfileDeviceState
+        } finally { Clear-Busy 'Joystick IDs rebuilt.' }
+    }
+}
+
+# Removes DirectInput's cached per-device data (calibration, OEM entries) so Windows recreates it
+function Reset-DirectInputCache([string[]]$VidPids) {
+    $vps = @($VidPids | Where-Object { $_ } | ForEach-Object { $_.ToUpperInvariant() } | Select-Object -Unique)
+    if ($vps.Count -eq 0) { return }
+    $names = @($vps | ForEach-Object { $vp = $_; $n = (@(Get-PresentGameControllers) | Where-Object { ([string]$_.VidPid).ToUpperInvariant() -eq $vp } | Select-Object -First 1).ActualProductName; if ($n) { "$n ($vp)" } else { $vp } })
+    if (-not (Confirm-Action 'Reset DirectInput cache' "Reset Windows' cached game-controller data for:`n`n- $($names -join "`n- ")`n`nThis removes any calibration made in Game Controllers (joy.cpl); calibration done in the maker's own software is not affected. The controllers then reconnect so Windows rebuilds the data. A backup is saved first.")) { return }
+    [void](Backup-JoyRegistry 'dinputreset' $vps)
+    Invoke-WithPollerHeld {
+        foreach ($vp in $vps) {
+            foreach ($loc in @(@('HKCU', "$($script:JoyPropsBase)\DirectInput\$vp"), @('HKCU', "$($script:JoyPropsBase)\Joystick\OEM\$vp"), @('HKLM', "$($script:JoyPropsBase)\Joystick\OEM\$vp"))) {
+                try { (Get-RegHive $loc[0]).DeleteSubKeyTree($loc[1], $false) } catch { Write-Log "DirectInput reset: couldn't remove $($loc[0])\$($loc[1]): $($_.Exception.Message)" }
+            }
+        }
+        Write-Log "Joystick IDs: reset DirectInput cache for $($vps -join ', ')."
+        $devs = @(Get-PresentGameControllers -EnabledOnly | Where-Object { $vps -contains ([string]$_.VidPid).ToUpperInvariant() })
+        Invoke-ControllerReconnect $devs 1500 'Reconnecting controllers'
+    }
+}
+
+# Lists USB / HID devices Windows remembers but that aren't connected, and removes the ones you tick
+function Remove-GhostDevices {
+    Set-Busy 'Looking for ghost devices...'
+    $ghosts = @()
+    try {
+        $ghosts = @(Get-PnpDevice -ErrorAction SilentlyContinue | Where-Object {
+            -not $_.Present -and $_.InstanceId -match '^(HID|USB)\\VID_[0-9A-F]{4}&PID_[0-9A-F]{4}'
+        } | Sort-Object FriendlyName)
+    } finally { Clear-Busy }
+    if ($ghosts.Count -eq 0) {
+        [void][System.Windows.Forms.MessageBox]::Show('No ghost USB or HID devices found.', "$($script:AppName) - Ghost devices")
+        return
+    }
+    $f = New-Object System.Windows.Forms.Form
+    $f.Text = 'Remove ghost devices'; $f.Size = UiSz 760 520; $f.StartPosition = 'CenterParent'; $f.Font = $script:UI.Font
+    $f.MinimizeBox = $false; $f.ShowInTaskbar = $false
+    $lbl = New-UiLabel "These USB and HID devices are remembered by Windows but not connected. Removing them is safe: anything you plug in again is set up fresh. Untick any you want to keep." 12 10 720 36
+    $clb = New-Object System.Windows.Forms.CheckedListBox
+    $clb.Location = UiPt 12 50; $clb.Size = UiSz 720 380; $clb.Anchor = 'Top,Bottom,Left,Right'; $clb.CheckOnClick = $true; $clb.HorizontalScrollbar = $true
+    foreach ($g in $ghosts) { $i = $clb.Items.Add("$($g.FriendlyName)   [$($g.Class)]   $($g.InstanceId)"); $clb.SetItemChecked($i, $true) }
+    $ok = New-UiButton 'Remove ticked' 520 440 120 30 'Bottom,Right' $true
+    $ok.DialogResult = [System.Windows.Forms.DialogResult]::OK
+    $cancel = New-UiButton 'Cancel' 646 440 86 30 'Bottom,Right'
+    $cancel.DialogResult = [System.Windows.Forms.DialogResult]::Cancel
+    $f.AcceptButton = $ok; $f.CancelButton = $cancel
+    $f.Controls.AddRange(@($lbl, $clb, $ok, $cancel))
+    $picked = @()
+    if ($f.ShowDialog($script:UI.Form) -eq [System.Windows.Forms.DialogResult]::OK) {
+        foreach ($ci in $clb.CheckedIndices) { $picked += $ghosts[$ci] }
+    }
+    $f.Dispose()
+    if ($picked.Count -eq 0) { return }
+    $removed = 0; $failed = @()
+    Set-Busy "Removing $($picked.Count) ghost device(s)..."
+    try {
+        foreach ($g in $picked) {
+            $out = (& pnputil.exe /remove-device "$($g.InstanceId)" 2>&1) -join ' '
+            if ($LASTEXITCODE -eq 0) { $removed++ } else { $failed += "$($g.FriendlyName): $out" }
+            [System.Windows.Forms.Application]::DoEvents()
+        }
+        & pnputil.exe /scan-devices 2>&1 | Out-Null
+    } finally { Clear-Busy "Removed $removed ghost device(s)." }
+    Write-Log "Removed $removed ghost device(s); $($failed.Count) failed."
+    $msg = "Removed $removed of $($picked.Count) ghost device(s)."
+    if ($failed.Count -gt 0) { $msg += "`n`nCouldn't remove:`n- $(($failed | Select-Object -First 8) -join "`n- ")" }
+    [void][System.Windows.Forms.MessageBox]::Show($msg, "$($script:AppName) - Ghost devices")
+}
+
+function Restore-JoyBackup {
+    if (-not (Test-Path -LiteralPath $script:JoyBackupDir)) {
+        [void][System.Windows.Forms.MessageBox]::Show('No backups have been made yet.', $script:AppName)
+        return
+    }
+    $dlg = New-Object System.Windows.Forms.OpenFileDialog
+    $dlg.InitialDirectory = $script:JoyBackupDir
+    $dlg.Filter = 'Registry backups (*.reg)|*.reg'
+    $dlg.Multiselect = $true
+    $dlg.Title = 'Pick the backup file(s) to restore (files from the same time belong together)'
+    $files = @()
+    if ($dlg.ShowDialog($script:UI.Form) -eq [System.Windows.Forms.DialogResult]::OK) { $files = @($dlg.FileNames) }
+    $dlg.Dispose()
+    if ($files.Count -eq 0) { return }
+    if (-not (Confirm-Action 'Restore backup' "Restore $($files.Count) backup file(s)?`n`n$(($files | ForEach-Object { Split-Path $_ -Leaf }) -join "`n")`n`nRestoring an ID table backup first clears the current table so no extra IDs are left over. Enabled controllers reconnect afterwards.")) { return }
+    Invoke-WithPollerHeld {
+        if ($files | Where-Object { $_ -match '_JoystickIDs\.reg$' }) {
+            foreach ($root in @(Get-JoyTableRoots)) { for ($s = 1; $s -le 16; $s++) { Clear-JoySlot $root $s } }
+        }
+        foreach ($file in $files) {
+            & reg.exe import $file 2>&1 | Out-Null
+            Write-Log "Joystick IDs: restored backup $(Split-Path $file -Leaf)."
+        }
+        Invoke-ControllerReconnect @(Get-PresentGameControllers -EnabledOnly) 1500 'Reconnecting controllers'
+    }
+}
+
 # ---------- Background tasks (slow scans run in a separate runspace so the window stays responsive) ----------
 $script:BgTasks = [System.Collections.ArrayList]::new()
 $script:BgTimer = New-Object System.Windows.Forms.Timer
@@ -4818,6 +5289,7 @@ function Request-DeviceScan([bool]$All = $false) {
         Set-ScanIndicators $false $msg
         Fill-ControllerList
         Fill-DeviceList
+        Fill-JoyIdList
     }
 }
 
@@ -5289,6 +5761,95 @@ function Get-InteractiveUserWarning {
         }
     } catch { Write-Log "Couldn't check the signed-in user: $($_.Exception.Message)" 'Debug' }
     return ''
+}
+
+# ---------- Joystick IDs tab ----------
+function Fill-JoyIdList {
+    $ui = $script:UI
+    if (-not $ui -or -not $ui.Ready -or -not $ui.IdList) { return }
+    if ($null -eq $script:DeviceCache) {
+        $ui.IdProblems.Text = 'Looking for controllers...'
+        return
+    }
+    $rows = @(Get-JoyIdRows)
+    $ui.IdRows = $rows
+    $keep = -1
+    if ($ui.IdList.SelectedIndices.Count -gt 0) { $keep = $ui.IdList.SelectedIndices[0] }
+    $lv = $ui.IdList
+    $lv.BeginUpdate()
+    try {
+        $lv.Items.Clear()
+        foreach ($r in $rows) {
+            if ($r.Kind -eq 'Empty' -and -not $ui.IdShowEmpty.Checked) { continue }
+            $idText = if ($r.Slot -gt 0) { [string]$r.Slot } else { '-' }
+            $it = New-Object System.Windows.Forms.ListViewItem($idText)
+            [void]$it.SubItems.Add($r.Status)
+            [void]$it.SubItems.Add([string]$r.Name)
+            [void]$it.SubItems.Add(($r.VidPid -replace '^VID_', '' -replace '&PID_', ':'))
+            [void]$it.SubItems.Add([string]$r.Sees)
+            [void]$it.SubItems.Add([string]$r.Users)
+            $it.UseItemStyleForSubItems = $false
+            $it.Tag = $r
+            switch ($r.Kind) {
+                'OK'        { $it.SubItems[1].ForeColor = $script:Theme.Ok }
+                'Broken'    { $it.SubItems[1].ForeColor = $script:Theme.Bad }
+                'Missing'   { $it.SubItems[1].ForeColor = $script:Theme.Bad }
+                'Duplicate' { $it.SubItems[1].ForeColor = $script:Theme.Warn }
+                'Stale'     { $it.SubItems[1].ForeColor = $script:Theme.Warn }
+                default     { $it.SubItems[1].ForeColor = $script:Theme.Muted }
+            }
+            [void]$lv.Items.Add($it)
+        }
+        if ($keep -ge 0 -and $keep -lt $lv.Items.Count) { $lv.Items[$keep].Selected = $true }
+    } finally { $lv.EndUpdate() }
+
+    $bad = @($rows | Where-Object { $_.Kind -in @('Broken', 'Missing') })
+    $warn = @($rows | Where-Object { $_.Kind -in @('Stale', 'Duplicate') })
+    $res = @($rows | Where-Object { $_.Kind -eq 'Reserved' })
+    $lines = @()
+    if (-not $script:JoyIdApiOk) { $lines += "Windows' joystick check couldn't be loaded, so IDs are listed without testing them." }
+    if ($bad.Count -gt 0) { $lines += "$($bad.Count) controller(s) can't be seen by games: $((@($bad | ForEach-Object { $_.Name }) | Select-Object -Unique) -join ', '). Click Fix problems." }
+    if ($warn.Count -gt 0) { $lines += "$($warn.Count) leftover ID(s) for controllers that aren't connected or are listed twice. Fix problems clears them." }
+    if ($res.Count -gt 0) { $lines += "$($res.Count) ID(s) belong to controllers a profile has disabled, so they can't be tested now. Activate the profile that uses them to check them." }
+    if ($lines.Count -eq 0) { $lines += 'No problems found. Every connected controller has a working ID.' }
+    $ui.IdProblems.Text = $lines -join "`n"
+    $ui.IdProblems.ForeColor = if ($bad.Count -gt 0) { $script:Theme.Bad } elseif ($warn.Count -gt 0) { $script:Theme.Warn } else { $script:Theme.Ok }
+    $ui.BtnIdFix.Enabled = ($bad.Count + $warn.Count) -gt 0
+    Update-JoyIdButtons
+}
+
+function Get-SelectedJoyIdRow {
+    $ui = $script:UI
+    if (-not $ui -or $ui.IdList.SelectedItems.Count -eq 0) { return $null }
+    return $ui.IdList.SelectedItems[0].Tag
+}
+
+function Update-JoyIdButtons {
+    $ui = $script:UI
+    $r = Get-SelectedJoyIdRow
+    $hasEntry = ($r -and $r.Slot -gt 0 -and $r.VidPid)
+    $ui.BtnIdMove.Enabled = [bool]$hasEntry
+    $ui.IdMoveTo.Enabled = [bool]$hasEntry
+    $ui.BtnIdClear.Enabled = [bool]$hasEntry
+    $ui.BtnIdReset.Enabled = [bool]($r -and $r.VidPid)
+}
+
+# Re-reads devices, then the table (the table alone is cheap; a full rescan catches plug/unplug changes)
+function Refresh-JoyIds([bool]$Rescan = $true) {
+    if ($Rescan) { Request-DeviceScan $false } else { Fill-JoyIdList }
+}
+
+# Runs a repair, then rescans so the list shows the result
+function Invoke-JoyIdAction([scriptblock]$Action) {
+    if ($script:UI.ScanRunning) {
+        [void][System.Windows.Forms.MessageBox]::Show('A device scan is still running. Try again in a moment.', $script:AppName)
+        return
+    }
+    try { & $Action } catch {
+        Write-Log "Joystick IDs action failed: $($_.Exception.Message)"
+        [void][System.Windows.Forms.MessageBox]::Show("That didn't work: $($_.Exception.Message)", "$($script:AppName) - Joystick IDs")
+    }
+    Refresh-JoyIds $true
 }
 
 # ---------- Log tab ----------
@@ -5937,11 +6498,12 @@ function Initialize-ManagerWindow {
     $pgProf = New-Object System.Windows.Forms.TabPage('Profiles');        $pgProf.Name = 'Profiles'
     $pgDev  = New-Object System.Windows.Forms.TabPage('Devices');         $pgDev.Name = 'Devices'
     $pgTest = New-Object System.Windows.Forms.TabPage('Controller Test'); $pgTest.Name = 'Test'
+    $pgIds  = New-Object System.Windows.Forms.TabPage('Joystick IDs');    $pgIds.Name = 'Ids'
     $pgAud  = New-Object System.Windows.Forms.TabPage('Audio');           $pgAud.Name = 'Audio'
     $pgMic  = New-Object System.Windows.Forms.TabPage('Mic Hotkeys');     $pgMic.Name = 'Mic'
     $pgTw   = New-Object System.Windows.Forms.TabPage('Tweaks');          $pgTw.Name = 'Tweaks'
     $pgLog  = New-Object System.Windows.Forms.TabPage('Log');             $pgLog.Name = 'Log'
-    foreach ($pg in @($pgDash, $pgProf, $pgDev, $pgTest, $pgAud, $pgMic, $pgTw, $pgLog)) { $pg.UseVisualStyleBackColor = $true; [void]$tabs.TabPages.Add($pg) }
+    foreach ($pg in @($pgDash, $pgProf, $pgDev, $pgTest, $pgIds, $pgAud, $pgMic, $pgTw, $pgLog)) { $pg.UseVisualStyleBackColor = $true; [void]$tabs.TabPages.Add($pg) }
 
     $f.Controls.Add($tabs); $f.Controls.Add($strip); $f.Controls.Add($hdr)
     $tabs.BringToFront()
@@ -5952,6 +6514,7 @@ function Initialize-ManagerWindow {
     $cProf = New-UiCanvas $W $H; $cDev = New-UiCanvas $W $H; $cAud = New-UiCanvas $W $H
     $cMic = New-UiCanvas $W $H;  $cTw = New-UiCanvas $W $H;  $cLog = New-UiCanvas $W $H
     $cTest = New-UiCanvas $W $H
+    $cIds = New-UiCanvas $W $H
     $cDash = New-UiCanvas $W $H
 
     # ================= Dashboard tab =================
@@ -6228,8 +6791,43 @@ function Initialize-ManagerWindow {
     $ui.LogTimer = New-Object System.Windows.Forms.Timer
     $ui.LogTimer.Interval = 2000
 
+    # ================= Joystick IDs tab =================
+    $ih = New-UiLabel "Windows gives every game controller an ID (1-16). Games and Game Controllers (joy.cpl) only see controllers whose ID works. Each ID is checked here; problems can be fixed, IDs can be moved or swapped, and the whole list can be rebuilt. Every change saves a backup first." 12 8 ($W - 24) 36 'Top,Left,Right'
+    $ui.IdList = New-UiListView 12 48 ($W - 24) 300 @('ID', 44, 'Status', 300, 'Controller', 250, 'VID:PID', 90, 'Windows sees', 130, 'Used by profiles', 240) $false
+    $ui.IdProblems = New-UiLabel '' 12 ($H - 260) ($W - 24) 60 'Bottom,Left,Right'
+    $ui.IdShowEmpty = New-Object System.Windows.Forms.CheckBox
+    $ui.IdShowEmpty.Text = 'Show empty IDs'; $ui.IdShowEmpty.Location = UiPt 12 ($H - 196); $ui.IdShowEmpty.Size = UiSz 160 24; $ui.IdShowEmpty.Anchor = 'Bottom,Left'
+    $ui.IdUserNote = New-UiLabel '' 180 ($H - 194) ($W - 192) 40 'Bottom,Left,Right'
+    $ui.IdUserNote.ForeColor = $script:Theme.Warn
+
+    $y1 = $H - 150
+    $ui.BtnIdRefresh = New-UiButton 'Refresh' 12 $y1 100 30 'Bottom,Left'
+    $lmv = New-UiLabel 'Move selected to ID' 128 ($y1 + 6) 130 20 'Bottom,Left'
+    $ui.IdMoveTo = New-Object System.Windows.Forms.ComboBox
+    $ui.IdMoveTo.DropDownStyle = 'DropDownList'; $ui.IdMoveTo.Location = UiPt 260 ($y1 + 3); $ui.IdMoveTo.Size = UiSz 56 24; $ui.IdMoveTo.Anchor = 'Bottom,Left'
+    for ($n = 1; $n -le 16; $n++) { [void]$ui.IdMoveTo.Items.Add([string]$n) }
+    $ui.IdMoveTo.SelectedIndex = 0
+    $ui.BtnIdMove = New-UiButton 'Move / swap' 322 $y1 110 30 'Bottom,Left'
+    $ui.BtnIdClear = New-UiButton 'Clear ID' 438 $y1 100 30 'Bottom,Left'
+    $ui.BtnIdReset = New-UiButton 'Reset cache for this controller' 544 $y1 220 30 'Bottom,Left'
+    $ui.BtnIdFix = New-UiButton 'Fix problems' ($W - 152) $y1 140 30 'Bottom,Right' $true
+
+    $y2 = $H - 108
+    $lr = New-UiLabel 'Reset tools:' 12 ($y2 + 6) 90 20 'Bottom,Left'
+    $ui.BtnIdReconnect = New-UiButton 'Reconnect controllers' 104 $y2 170 30 'Bottom,Left'
+    $ui.BtnIdRebuild = New-UiButton 'Rebuild all IDs' 280 $y2 140 30 'Bottom,Left'
+    $ui.BtnIdGhosts = New-UiButton 'Remove ghost devices' 426 $y2 170 30 'Bottom,Left'
+    $ui.BtnIdRestore = New-UiButton 'Restore backup' 602 $y2 130 30 'Bottom,Left'
+    $ui.BtnIdBackups = New-UiButton 'Backups folder' 738 $y2 130 30 'Bottom,Left'
+    $ui.BtnIdJoyCpl = New-UiButton 'Game Controllers' ($W - 152) $y2 140 30 'Bottom,Right'
+
+    $ui.IdTips = New-UiLabel "Tips: activate the profile that uses a controller before fixing it (disabled controllers can't be tested). IDs are stored per controller model, so two identical controllers can't be told apart. Moving IDs can change which controller a game treats as joystick 1, so check your bindings afterwards." 12 ($H - 64) ($W - 24) 54 'Bottom,Left,Right'
+    $ui.IdTips.ForeColor = $script:Theme.Muted
+    $cIds.Controls.AddRange(@($ih, $ui.IdList, $ui.IdProblems, $ui.IdShowEmpty, $ui.IdUserNote, $ui.BtnIdRefresh, $lmv, $ui.IdMoveTo, $ui.BtnIdMove, $ui.BtnIdClear, $ui.BtnIdReset, $ui.BtnIdFix, $lr, $ui.BtnIdReconnect, $ui.BtnIdRebuild, $ui.BtnIdGhosts, $ui.BtnIdRestore, $ui.BtnIdBackups, $ui.BtnIdJoyCpl, $ui.IdTips))
+    $ui.IdList.Size = UiSz ($W - 24) ($H - 260 - 48 - 8)
+
     # Dock every canvas into its page now that all controls are placed
-    foreach ($pair in @(@($pgDash, $cDash), @($pgProf, $cProf), @($pgDev, $cDev), @($pgTest, $cTest), @($pgAud, $cAud), @($pgMic, $cMic), @($pgTw, $cTw), @($pgLog, $cLog), @($pc, $cPc), @($pau, $cPau), @($pp, $cPp))) {
+    foreach ($pair in @(@($pgDash, $cDash), @($pgProf, $cProf), @($pgDev, $cDev), @($pgTest, $cTest), @($pgIds, $cIds), @($pgAud, $cAud), @($pgMic, $cMic), @($pgTw, $cTw), @($pgLog, $cLog), @($pc, $cPc), @($pau, $cPau), @($pp, $cPp))) {
         Attach-UiCanvas $pair[0] $pair[1]
     }
 
@@ -6429,6 +7027,46 @@ function Edit-ProfileMic($ProfileObj) {
 function Register-ManagerEvents {
     $ui = $script:UI
 
+    # ----- Joystick IDs tab -----
+    $ui.IdList.Add_SelectedIndexChanged({
+        Update-JoyIdButtons
+        $r = Get-SelectedJoyIdRow
+        if ($r -and $r.Slot -gt 0) { $script:UI.IdMoveTo.SelectedIndex = $r.Slot - 1 }
+    })
+    $ui.IdShowEmpty.Add_CheckedChanged({ Fill-JoyIdList })
+    $ui.BtnIdRefresh.Add_Click({ Refresh-JoyIds $true })
+    $ui.BtnIdMove.Add_Click({
+        $r = Get-SelectedJoyIdRow
+        if (-not $r -or $r.Slot -lt 1) { return }
+        $to = $script:UI.IdMoveTo.SelectedIndex + 1
+        if ($to -eq $r.Slot) { [void][System.Windows.Forms.MessageBox]::Show("It's already ID $to. Pick a different ID.", $script:AppName); return }
+        Invoke-JoyIdAction { Move-JoySlot $r.Slot $to }
+    })
+    $ui.BtnIdClear.Add_Click({
+        $r = Get-SelectedJoyIdRow
+        if ($r -and $r.Slot -gt 0) { Invoke-JoyIdAction { Clear-JoySlotFromUi $r.Slot } }
+    })
+    $ui.BtnIdReset.Add_Click({
+        $r = Get-SelectedJoyIdRow
+        if ($r -and $r.VidPid) { Invoke-JoyIdAction { Reset-DirectInputCache @($r.VidPid) } }
+    })
+    $ui.BtnIdFix.Add_Click({ Invoke-JoyIdAction { Invoke-JoyIdFix } })
+    $ui.BtnIdReconnect.Add_Click({
+        $devs = @(Get-PresentGameControllers -EnabledOnly)
+        if ($devs.Count -eq 0) { [void][System.Windows.Forms.MessageBox]::Show('No enabled game controllers found.', $script:AppName); return }
+        if (-not (Confirm-Action 'Reconnect controllers' "Switch these controllers off and back on, one at a time?`n`n- $((@($devs | ForEach-Object { $_.ActualProductName })) -join "`n- ")`n`nClose games first; they may lose the controllers until restarted.")) { return }
+        Invoke-JoyIdAction { Invoke-WithPollerHeld { Invoke-ControllerReconnect $devs 1500 'Reconnecting controllers' } }
+    })
+    $ui.BtnIdRebuild.Add_Click({ Invoke-JoyIdAction { Invoke-JoyIdRebuild } })
+    $ui.BtnIdGhosts.Add_Click({ Invoke-JoyIdAction { Remove-GhostDevices } })
+    $ui.BtnIdRestore.Add_Click({ Invoke-JoyIdAction { Restore-JoyBackup } })
+    $ui.BtnIdBackups.Add_Click({
+        if (-not (Test-Path -LiteralPath $script:JoyBackupDir)) { New-Item -ItemType Directory -Path $script:JoyBackupDir -Force | Out-Null }
+        Start-Process explorer.exe $script:JoyBackupDir
+    })
+    $ui.BtnIdJoyCpl.Add_Click({ Start-Process control.exe 'joy.cpl' })
+
+
     $ui.Form.Add_FormClosing({
         param($s, $e)
         if (-not $script:Exiting -and $e.CloseReason -eq [System.Windows.Forms.CloseReason]::UserClosing) {
@@ -6455,6 +7093,13 @@ function Register-ManagerEvents {
         switch ($name) {
             'Dashboard' { Fill-DashProfileCombo; Update-Dashboard }
             'Devices' { if ($null -eq $script:DeviceCache) { Request-DeviceScan $script:UI.DevAllHid.Checked } else { Fill-DeviceList } }
+            'Ids'     {
+                if ($null -eq $script:DeviceCache) { if (-not $script:UI.ScanRunning) { Request-DeviceScan $false } } else { Fill-JoyIdList }
+                if (-not $script:UI.IdUserChecked) {
+                    $script:UI.IdUserChecked = $true
+                    if (Get-InteractiveUserWarning) { $script:UI.IdUserNote.Text = "This app runs as '$([Environment]::UserName)', not the signed-in account. Joystick IDs are stored per account, so changes here affect '$([Environment]::UserName)'. Run the app as the signed-in user for ID changes to reach your games." }
+                }
+            }
             'Audio'   { Fill-MainAudio }
             'Mic'     { Fill-MicProfileList; Update-MicTab }
             'Tweaks'  {
