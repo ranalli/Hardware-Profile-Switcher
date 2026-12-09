@@ -33,7 +33,7 @@
 #>
 
 # Bump this before publishing a new release: running copies compare it with the published script to detect updates.
-$script:AppVersion  = '6.1.1'
+$script:AppVersion  = '6.1.2'
 $script:AppName     = 'Controller Profile Monitor'
 # Published copy of this script, used by Check for Updates (and as the install source when run via irm | iex).
 $script:RepoScriptUrl = 'https://raw.githubusercontent.com/ranalli/Hardware-Profile-Switcher/refs/heads/main/ControllerProfileMonitor.ps1'
@@ -2824,6 +2824,8 @@ function Invoke-TweakApply($Def) {
                 $info = Get-RegValueInfo $item
                 $backup += [pscustomobject]@{ Hive = $item.Hive; Key = $item.Key; Name = $item.Name; Kind = $item.Kind; Existed = [bool]$info.Exists; Value = $info.Value }
                 Set-RegValueInfo $item $item.Value
+                Write-Log "  $($item.Hive)\$($item.Key)\$($item.Name): $(if ($info.Exists) { $info.Value } else { '(not set)' }) -> $($item.Value)" 'Debug'
+                if (-not (Test-RegItemApplied $item)) { throw "Windows did not keep $($item.Hive)\$($item.Key)\$($item.Name)." }
             }
         }
         'UsbSuspend' {
@@ -2832,6 +2834,8 @@ function Invoke-TweakApply($Def) {
             if (-not $v) { throw 'USB selective suspend is not available on this power plan.' }
             $backup += [pscustomobject]@{ Scheme = $scheme; Ac = $v[0]; Dc = $v[1] }
             Set-UsbSuspendValues $scheme 0 0
+            $after = Get-UsbSuspendValues $scheme
+            Write-Log "  USB selective suspend on plan ${scheme}: AC $($v[0])/DC $($v[1]) -> AC $($after[0])/DC $($after[1])" 'Debug'
         }
         'Mouse' {
             $m = Get-MouseAccel
@@ -2858,6 +2862,7 @@ function Invoke-TweakRevert($Def) {
                 foreach ($b in $backup) {
                     $item = @{ Hive = $b.Hive; Key = $b.Key; Name = $b.Name; Kind = $b.Kind }
                     if ($b.Existed) { Set-RegValueInfo $item $b.Value } else { Set-RegValueInfo $item $null $true }
+                    Write-Log "  $($b.Hive)\$($b.Key)\$($b.Name) restored to $(if ($b.Existed) { $b.Value } else { '(not set)' })" 'Debug'
                 }
             } else {
                 # Applied outside this app: go back to Windows defaults
@@ -4090,63 +4095,113 @@ function Update-MicTab {
 }
 
 # ---------- Tweaks tab ----------
+function Set-TweakRow($Item, $Def) {
+    # Fills one row: the checkbox shows whether the tweak is currently on
+    $status = Get-TweakStatus $Def
+    $Item.SubItems[2].Text = $status
+    $Item.SubItems[4].Text = if ($script:TweakBackups.ContainsKey($Def.Id)) { 'Yes' } else { '' }
+    $Item.SubItems[2].ForeColor = switch ($status) { 'Applied' { $script:Theme.Ok } 'Partly applied' { $script:Theme.Warn } 'Not applied' { $script:Theme.Muted } default { $script:Theme.Bad } }
+    $script:UI.SuppressTweak = $true
+    try { $Item.Checked = ($status -eq 'Applied') } finally { $script:UI.SuppressTweak = $false }
+    Write-Log "Tweak status: $($Def.Name) = $status" 'Debug'
+    return $status
+}
+
 function Refresh-TweakList {
     $ui = $script:UI
     Set-Busy 'Reading tweak status...'
     try {
+        $ui.SuppressTweak = $true
         $ui.TweakList.BeginUpdate()
         $ui.TweakList.Items.Clear()
         foreach ($def in $script:TweakDefs) {
-            $status = Get-TweakStatus $def
             $it = New-Object System.Windows.Forms.ListViewItem([string]$def.Name)
             [void]$it.SubItems.Add([string]$def.Category)
-            [void]$it.SubItems.Add($status)
-            [void]$it.SubItems.Add($(if ($def.Restart) { $def.Restart } else { 'No' }))
-            [void]$it.SubItems.Add($(if ($script:TweakBackups.ContainsKey($def.Id)) { 'Yes' } else { '' }))
+            [void]$it.SubItems.Add('...')
+            [void]$it.SubItems.Add($(if ($def.Restart) { $def.Restart } else { 'Immediately' }))
+            [void]$it.SubItems.Add('')
             $it.Tag = $def
             $it.UseItemStyleForSubItems = $false
-            $it.SubItems[2].ForeColor = switch ($status) { 'Applied' { $script:Theme.Ok } 'Partly applied' { $script:Theme.Warn } 'Not applied' { $script:Theme.Muted } default { $script:Theme.Bad } }
             [void]$ui.TweakList.Items.Add($it)
-            [System.Windows.Forms.Application]::DoEvents()
         }
         $ui.TweakList.EndUpdate()
-    } finally { Clear-Busy 'Tweak status updated.' }
-}
-
-function Invoke-CheckedTweaks([bool]$Apply) {
-    $ui = $script:UI
-    $defs = @($ui.TweakList.CheckedItems | ForEach-Object { $_.Tag })
-    if ($defs.Count -eq 0) {
-        [void][System.Windows.Forms.MessageBox]::Show('Tick the tweaks you want to change first.', $script:AppName)
-        return
-    }
-    $verb = if ($Apply) { 'Apply' } else { 'Revert' }
-    $ans = [System.Windows.Forms.MessageBox]::Show(
-        "$verb these system-wide tweaks?`n`n- $((($defs | ForEach-Object { $_.Name }) -join "`n- "))",
-        "$($script:AppName) - Tweaks", [System.Windows.Forms.MessageBoxButtons]::YesNo, [System.Windows.Forms.MessageBoxIcon]::Question)
-    if ($ans -ne [System.Windows.Forms.DialogResult]::Yes) { return }
-    $errors = @()
-    $restart = @()
-    Set-Busy "$verb tweaks..."
-    try {
-        foreach ($def in $defs) {
-            try {
-                if ($Apply) { Invoke-TweakApply $def } else { Invoke-TweakRevert $def }
-                if ($def.Restart) { $restart += "$($def.Name) ($($def.Restart))" }
-            } catch {
-                $errors += "$($def.Name): $($_.Exception.Message)"
-                Write-Log "Tweak '$($def.Id)' $verb failed: $($_.Exception.Message)"
-            }
+        foreach ($it in @($ui.TweakList.Items)) {
+            [void](Set-TweakRow $it $it.Tag)
             [System.Windows.Forms.Application]::DoEvents()
         }
-    } finally { Clear-Busy "$verb finished." }
+    } finally {
+        $ui.SuppressTweak = $false
+        Clear-Busy 'Tweak status updated. Tick a tweak to turn it on, untick it to turn it off.'
+    }
+}
+
+# Called when the user ticks or unticks a tweak: ticked = apply, unticked = revert
+function Set-TweakFromItem($Item) {
+    $ui = $script:UI
+    $def = $Item.Tag
+    $on = [bool]$Item.Checked
+    $verb = if ($on) { 'Applying' } else { 'Reverting' }
+    Write-Log "Tweak '$($def.Name)': $($verb.ToLower()) (requested in the Tweaks tab)."
+    $ui.TweakBusy = $true
+    Set-Busy "$verb '$($def.Name)'..."
+    $failed = $null
+    try {
+        if ($on) { Invoke-TweakApply $def } else { Invoke-TweakRevert $def }
+    } catch {
+        $failed = $_.Exception.Message
+        Write-Log "Tweak '$($def.Name)' $($verb.ToLower()) failed: $failed"
+    } finally {
+        $ui.TweakBusy = $false
+    }
+    $status = Set-TweakRow $Item $def
+    if ($failed) {
+        Clear-Busy "Couldn't change '$($def.Name)'."
+        [void][System.Windows.Forms.MessageBox]::Show("Couldn't change '$($def.Name)':`n$failed", "$($script:AppName) - Tweaks",
+            [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Warning)
+        return
+    }
+    $expected = if ($on) { 'Applied' } else { 'Not applied' }
+    if ($status -ne $expected -and $status -ne 'Partly applied') {
+        Write-Log "Tweak '$($def.Name)': Windows reports '$status' after the change (expected '$expected')."
+    }
+    $when = if ($def.Restart) { " Takes full effect after: $($def.Restart.ToLower())." } else { '' }
+    Clear-Busy "'$($def.Name)' is now: $status.$when"
+    if ($def.Id -eq 'UltimatePlan') {
+        $ui.PlanCache = $null
+        if ($ui.EditorProfile) { Fill-PowerPlanCombo $ui.PerfPlan $ui.EditorProfile.Perf.PowerPlan $ui.EditorProfile.Perf.PowerPlanName }
+    }
+}
+
+function Undo-AllTweaks {
+    $ids = @($script:TweakBackups.Keys)
+    if ($ids.Count -eq 0) {
+        [void][System.Windows.Forms.MessageBox]::Show('This app has no saved tweak backups, so there is nothing to undo.', "$($script:AppName) - Tweaks")
+        return
+    }
+    $defs = @($script:TweakDefs | Where-Object { $ids -contains $_.Id })
+    $ans = [System.Windows.Forms.MessageBox]::Show(
+        "Put back the original values for:`n`n- $((($defs | ForEach-Object { $_.Name }) -join "`n- "))",
+        "$($script:AppName) - Tweaks", [System.Windows.Forms.MessageBoxButtons]::YesNo, [System.Windows.Forms.MessageBoxIcon]::Question)
+    if ($ans -ne [System.Windows.Forms.DialogResult]::Yes) { return }
+    Write-Log "Undoing all $($defs.Count) tweak(s) made by this app."
+    foreach ($def in $defs) {
+        try { Invoke-TweakRevert $def } catch { Write-Log "Tweak '$($def.Name)' revert failed: $($_.Exception.Message)" }
+    }
     Refresh-TweakList
-    $ui.PlanCache = $null   # the Ultimate Performance tweak may have added a plan
-    if ($ui.EditorProfile) { Fill-PowerPlanCombo $ui.PerfPlan $ui.EditorProfile.Perf.PowerPlan $ui.EditorProfile.Perf.PowerPlanName }
-    $msg = "$verb finished."
-    if ($restart.Count -gt 0) { $msg += "`n`nThese take full effect after a sign-out or restart:`n- $($restart -join "`n- ")" }
-    if ($errors.Count -gt 0) { $msg += "`n`nProblems:`n- $($errors -join "`n- ")" }
-    [void][System.Windows.Forms.MessageBox]::Show($msg, "$($script:AppName) - Tweaks")
+}
+
+# Elevated with a different (admin) account? Then per-user tweaks land in that account, not yours.
+function Get-InteractiveUserWarning {
+    try {
+        $ex = Get-CimInstance Win32_Process -Filter "Name='explorer.exe'" -ErrorAction Stop | Select-Object -First 1
+        if (-not $ex) { return '' }
+        $owner = Invoke-CimMethod -InputObject $ex -MethodName GetOwner -ErrorAction Stop
+        if ($owner.User -and $owner.User -ine [Environment]::UserName) {
+            Write-Log "Running as '$([Environment]::UserName)' but signed in as '$($owner.User)': per-user tweaks apply to '$([Environment]::UserName)'."
+            return "Note: this app runs as '$([Environment]::UserName)' but you're signed in as '$($owner.User)'. Per-user tweaks (Game Mode, Game Bar recording, mouse acceleration) would change the '$([Environment]::UserName)' account, not yours."
+        }
+    } catch { Write-Log "Couldn't check the signed-in user: $($_.Exception.Message)" 'Debug' }
+    return ''
 }
 
 # ---------- Log tab ----------
@@ -4304,6 +4359,7 @@ function Initialize-ManagerWindow {
     $ui.SuppressSelect = $false; $ui.SuppressCheck = $false; $ui.CtlDirty = $false
     $ui.ScanRunning = $false; $ui.ScanWasAll = $false; $ui.EditorProfile = $null
     $ui.PlanCache = $null; $ui.TweaksLoaded = $false
+    $ui.SuppressTweak = $false; $ui.TweakBusy = $false; $ui.TweakDblClick = $false
 
     $W = 1104; $H = 616   # usable tab-page size at the default window size; anchors handle resizing
 
@@ -4531,17 +4587,18 @@ function Initialize-ManagerWindow {
     $pgMic.Controls.AddRange(@($ui.MicBig, $ui.MicStatus, $ui.BtnMicGlobal, $ui.MicSuspend, $lmc, $ui.MicList, $ui.BtnMicProfile))
 
     # ================= Tweaks tab =================
-    $lt = New-UiLabel 'System-wide gaming and network tweaks. Each one is backed up when you apply it, and Revert puts the original value back. They stay in effect when this app is closed. Create a restore point first if you want a full safety net.' 12 8 ($W - 24) 40 'Top,Left,Right'
+    $lt = New-UiLabel 'Tick a tweak to turn it on, untick it to turn it off. The change happens straight away and is logged. Original values are backed up the first time, so unticking puts them back. Tweaks stay in effect when this app is closed.' 12 8 ($W - 24) 40 'Top,Left,Right'
     $lt.ForeColor = $script:Theme.Muted
-    $ui.TweakList = New-UiListView 12 52 ($W - 24) ($H - 150) @('Tweak (tick to select)', 360, 'Category', 90, 'Status', 110, 'Takes effect after', 130, 'Backup saved', 100) $true
+    $ui.TweakList = New-UiListView 12 52 ($W - 24) ($H - 150) @('Tweak (ticked = on)', 360, 'Category', 90, 'Status', 110, 'Takes effect', 130, 'Backup saved', 100) $true
     $ui.TweakList.MultiSelect = $false
     $ui.TweakDesc = New-UiLabel 'Select a tweak to see what it does.' 12 ($H - 92) ($W - 24) 44 'Bottom,Left,Right'
     $ui.TweakDesc.BorderStyle = 'FixedSingle'; $ui.TweakDesc.Padding = New-Object System.Windows.Forms.Padding(6); $ui.TweakDesc.BackColor = [System.Drawing.Color]::White
-    $ui.BtnTweakApply = New-UiButton 'Apply ticked' 12 ($H - 40) 140 30 'Bottom,Left' $true
-    $ui.BtnTweakRevert = New-UiButton 'Revert ticked' 160 ($H - 40) 140 30 'Bottom,Left'
-    $ui.BtnTweakRefresh = New-UiButton 'Refresh status' 308 ($H - 40) 130 30 'Bottom,Left'
-    $ui.BtnRestorePoint = New-UiButton 'Create restore point' 446 ($H - 40) 170 30 'Bottom,Left'
-    $pgTw.Controls.AddRange(@($lt, $ui.TweakList, $ui.TweakDesc, $ui.BtnTweakApply, $ui.BtnTweakRevert, $ui.BtnTweakRefresh, $ui.BtnRestorePoint))
+    $ui.BtnTweakRefresh = New-UiButton 'Refresh status' 12 ($H - 40) 130 30 'Bottom,Left' $true
+    $ui.BtnTweakRevert = New-UiButton 'Undo all tweaks made here' 150 ($H - 40) 190 30 'Bottom,Left'
+    $ui.BtnRestorePoint = New-UiButton 'Create restore point' 348 ($H - 40) 170 30 'Bottom,Left'
+    $ui.TweakUserNote = New-UiLabel '' 528 ($H - 44) ($W - 540) 40 'Bottom,Left,Right'
+    $ui.TweakUserNote.ForeColor = $script:Theme.Bad
+    $pgTw.Controls.AddRange(@($lt, $ui.TweakList, $ui.TweakDesc, $ui.BtnTweakRefresh, $ui.BtnTweakRevert, $ui.BtnRestorePoint, $ui.TweakUserNote))
 
     # ================= Log tab =================
     $ui.BtnLogRefresh = New-UiButton 'Refresh' 12 10 90 30
@@ -4774,7 +4831,13 @@ function Register-ManagerEvents {
             'Devices' { if ($null -eq $script:DeviceCache) { Request-DeviceScan $script:UI.DevAllHid.Checked } else { Fill-DeviceList } }
             'Audio'   { Fill-MainAudio }
             'Mic'     { Fill-MicProfileList; Update-MicTab }
-            'Tweaks'  { if (-not $script:UI.TweaksLoaded) { $script:UI.TweaksLoaded = $true; Refresh-TweakList } }
+            'Tweaks'  {
+                if (-not $script:UI.TweaksLoaded) {
+                    $script:UI.TweaksLoaded = $true
+                    $script:UI.TweakUserNote.Text = Get-InteractiveUserWarning
+                    Refresh-TweakList
+                }
+            }
             'Log'     { Refresh-LogView }
         }
     })
@@ -4987,8 +5050,22 @@ function Register-ManagerEvents {
         $d = $script:UI.TweakList.SelectedItems[0].Tag
         $script:UI.TweakDesc.Text = "$($d.Description)$(if ($d.Restart) { "  Takes full effect after: $($d.Restart.ToLower())." })"
     })
-    $ui.BtnTweakApply.Add_Click({ Invoke-CheckedTweaks $true })
-    $ui.BtnTweakRevert.Add_Click({ Invoke-CheckedTweaks $false })
+    # Ticking applies, unticking reverts. Double-clicking a row must not flip the checkbox (ListView default).
+    $ui.TweakList.Add_MouseDown({
+        param($s, $e)
+        $script:UI.TweakDblClick = ($e.Clicks -gt 1)
+    })
+    $ui.TweakList.Add_ItemCheck({
+        param($s, $e)
+        if ($script:UI.SuppressTweak) { return }
+        if ($script:UI.TweakDblClick -or $script:UI.TweakBusy) { $e.NewValue = $e.CurrentValue }
+    })
+    $ui.TweakList.Add_ItemChecked({
+        param($s, $e)
+        if ($script:UI.SuppressTweak -or $script:UI.TweakBusy) { return }
+        Set-TweakFromItem $e.Item
+    })
+    $ui.BtnTweakRevert.Add_Click({ Undo-AllTweaks })
     $ui.BtnTweakRefresh.Add_Click({ Refresh-TweakList })
     $ui.BtnRestorePoint.Add_Click({
         $script:UI.BtnRestorePoint.Enabled = $false
