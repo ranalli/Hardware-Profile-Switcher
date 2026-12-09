@@ -36,7 +36,7 @@
 #>
 
 # Bump this before publishing a new release: running copies compare it with the published script to detect updates.
-$script:AppVersion  = '6.3.3'
+$script:AppVersion  = '6.3.4'
 $script:AppName     = 'Controller Profile Monitor'
 # Published copy of this script, used by Check for Updates (and as the install source when run via irm | iex).
 $script:RepoScriptUrl = 'https://raw.githubusercontent.com/ranalli/Hardware-Profile-Switcher/refs/heads/main/ControllerProfileMonitor.ps1'
@@ -1942,7 +1942,7 @@ using System.Runtime.InteropServices;
 public interface IDirectInput8WMin
 {
     [PreserveSig] int CreateDevice(ref Guid rguid, out IntPtr dev, IntPtr outer);
-    [PreserveSig] int EnumDevices(int devType, DiEnumCallback cb, IntPtr pvRef, int flags);
+    [PreserveSig] int EnumDevices(int devType, [MarshalAs(UnmanagedType.FunctionPtr)] DiEnumCallback cb, IntPtr pvRef, int flags);
     [PreserveSig] int GetDeviceStatus(ref Guid rguid);
 }
 
@@ -6010,7 +6010,7 @@ if ($Mode -eq 'open') {
         $proc.Dispose()
         $err = @($lines | Where-Object { $_ -like 'ERR|*' } | ForEach-Object { $_.Substring(4) })
         if ($Mode -ne 'open' -and -not ($lines -contains 'DONE')) {
-            $script:DiApiError = if ($err.Count) { $err -join '; ' } else { "the DirectInput check crashed (exit code 0x{0:X8}). A controller driver or hiding tool is faulting inside DirectInput" -f $code }
+            $script:DiApiError = if ($err.Count) { $err -join '; ' } else { "the DirectInput check helper crashed (exit code 0x{0:X8})" -f $code }
             Write-Log "DirectInput check failed: $($script:DiApiError)"
             return $null
         }
@@ -6062,7 +6062,7 @@ function Invoke-ControllerDiagnosis($Row) {
         $di = Get-DirectInputVidPids -Fresh
         if ($null -eq $di) {
             $out.Add("[PROBLEM] DirectInput check failed: $($script:DiApiError)")
-            if ($script:DiApiError -match 'crashed') { $causes.Add('DirectInput itself crashes while listing controllers. A faulty controller driver, vJoy, or a hiding tool is the usual cause; games will fail the same way. Check the filter drivers below and HidHide.') }
+            if ($script:DiApiError -match 'crashed') { $causes.Add("The DirectInput check couldn't finish, so this report can't say whether games see the controller. If Game Controllers (joy.cpl) opens without crashing, DirectInput itself is working; please share this report.") }
         } else {
             $seen = @($di | Where-Object { $_ -eq $vp }).Count
             $out.Add("DirectInput (games, joy.cpl) sees $(@($di).Count) controller(s): $((@($di | Select-Object -Unique)) -join ', ')")
