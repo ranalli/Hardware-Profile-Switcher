@@ -36,7 +36,7 @@
 #>
 
 # Bump this before publishing a new release: running copies compare it with the published script to detect updates.
-$script:AppVersion  = '6.4.5'
+$script:AppVersion  = '6.4.6'
 $script:AppName     = 'Controller Profile Monitor'
 # Published copy of this script, used by Check for Updates (and as the install source when run via irm | iex).
 $script:RepoScriptUrl = 'https://raw.githubusercontent.com/ranalli/Hardware-Profile-Switcher/refs/heads/main/ControllerProfileMonitor.ps1'
@@ -4385,9 +4385,9 @@ function Get-JoyTableAlignment($DiSees) {
         $saved = Get-DeviceJoyId ([string]$d.InstanceId)
         $slot = if ($null -ne $saved) { [int]$saved + 1 } else { 0 }
         $owner = if ($slot -ge 1 -and $slot -le 16 -and $table[$slot]) { [string]$table[$slot].OEMName } else { '' }
-        $home = @($table.Keys | Where-Object { $table[$_].OEMName -eq $vp } | Sort-Object)
+        $homeSlots = @($table.Keys | Where-Object { $table[$_].OEMName -eq $vp } | Sort-Object)
         $visible = ($null -ne $DiSees -and @($DiSees | Where-Object { $_ -eq $vp }).Count -gt 0)
-        $out += [pscustomobject]@{ Device = $d; VidPid = $vp; Saved = $saved; Slot = $slot; SlotOwner = $owner; HomeSlots = $home; Visible = $visible; Aligned = ($owner -eq $vp) }
+        $out += [pscustomobject]@{ Device = $d; VidPid = $vp; Saved = $saved; Slot = $slot; SlotOwner = $owner; HomeSlots = $homeSlots; Visible = $visible; Aligned = ($owner -eq $vp) }
     }
     return $out
 }
