@@ -36,7 +36,7 @@
 #>
 
 # Bump this before publishing a new release: running copies compare it with the published script to detect updates.
-$script:AppVersion  = '6.3.4'
+$script:AppVersion  = '6.3.5'
 $script:AppName     = 'Controller Profile Monitor'
 # Published copy of this script, used by Check for Updates (and as the install source when run via irm | iex).
 $script:RepoScriptUrl = 'https://raw.githubusercontent.com/ranalli/Hardware-Profile-Switcher/refs/heads/main/ControllerProfileMonitor.ps1'
@@ -2018,6 +2018,79 @@ public static class DiProbe
         }
         catch (Exception ex) { LastError = ex.Message; }
         return found.ToArray();
+    }
+
+    [DllImport("hid.dll")] static extern bool HidD_GetPreparsedData(IntPtr h, out IntPtr pp);
+    [DllImport("hid.dll")] static extern bool HidD_FreePreparsedData(IntPtr pp);
+    [DllImport("hid.dll")] static extern int HidP_GetCaps(IntPtr pp, IntPtr caps);
+    [DllImport("hid.dll")] static extern int HidP_GetButtonCaps(int type, IntPtr caps, ref ushort len, IntPtr pp);
+    [DllImport("hid.dll")] static extern int HidP_GetValueCaps(int type, IntPtr caps, ref ushort len, IntPtr pp);
+
+    // "page:usage|buttons|axis,axis,..." (axis = page:usage) or "ERR..." - how the device describes itself
+    public static string ReadCaps(string path)
+    {
+        IntPtr h = CreateFileW(path, 0, 3, IntPtr.Zero, 3, 0, IntPtr.Zero);
+        if (h == new IntPtr(-1)) return "ERR open " + Marshal.GetLastWin32Error();
+        IntPtr pp = IntPtr.Zero;
+        IntPtr buf = Marshal.AllocHGlobal(64);
+        try
+        {
+            if (!HidD_GetPreparsedData(h, out pp)) return "ERR preparsed " + Marshal.GetLastWin32Error();
+            HidP_GetCaps(pp, buf);
+            int usage = (ushort)Marshal.ReadInt16(buf, 0);
+            int page = (ushort)Marshal.ReadInt16(buf, 2);
+            int nBtnCaps = (ushort)Marshal.ReadInt16(buf, 46);
+            int nValCaps = (ushort)Marshal.ReadInt16(buf, 48);
+            int buttons = 0;
+            System.Text.StringBuilder axes = new System.Text.StringBuilder();
+            if (nBtnCaps > 0)
+            {
+                ushort n = (ushort)nBtnCaps;
+                IntPtr bc = Marshal.AllocHGlobal(72 * n);
+                try
+                {
+                    if (HidP_GetButtonCaps(0, bc, ref n, pp) == 0x110000)
+                        for (int i = 0; i < n; i++)
+                        {
+                            IntPtr c = new IntPtr(bc.ToInt64() + 72 * i);
+                            bool range = Marshal.ReadByte(c, 12) != 0;
+                            int lo = (ushort)Marshal.ReadInt16(c, 56), hi = (ushort)Marshal.ReadInt16(c, 58);
+                            buttons += range ? (hi - lo + 1) : 1;
+                        }
+                }
+                finally { Marshal.FreeHGlobal(bc); }
+            }
+            if (nValCaps > 0)
+            {
+                ushort n = (ushort)nValCaps;
+                IntPtr vc = Marshal.AllocHGlobal(72 * n);
+                try
+                {
+                    if (HidP_GetValueCaps(0, vc, ref n, pp) == 0x110000)
+                        for (int i = 0; i < n; i++)
+                        {
+                            IntPtr c = new IntPtr(vc.ToInt64() + 72 * i);
+                            int vp = (ushort)Marshal.ReadInt16(c, 0);
+                            bool range = Marshal.ReadByte(c, 12) != 0;
+                            int lo = (ushort)Marshal.ReadInt16(c, 56), hi = range ? (ushort)Marshal.ReadInt16(c, 58) : lo;
+                            int bits = (ushort)Marshal.ReadInt16(c, 18);
+                            for (int u = lo; u <= hi && u - lo < 32; u++)
+                            {
+                                if (axes.Length > 0) axes.Append(",");
+                                axes.Append(vp.ToString("X2") + ":" + u.ToString("X2") + "/" + bits);
+                            }
+                        }
+                }
+                finally { Marshal.FreeHGlobal(vc); }
+            }
+            return page.ToString("X2") + ":" + usage.ToString("X2") + "|" + buttons + "|" + axes.ToString();
+        }
+        finally
+        {
+            if (pp != IntPtr.Zero) HidD_FreePreparsedData(pp);
+            Marshal.FreeHGlobal(buf);
+            CloseHandle(h);
+        }
     }
 
     // 0 = opened fine; 5 = access denied (hidden / filtered); 32 = another program has it open exclusively; 2/3 = not found
@@ -5982,6 +6055,7 @@ function Invoke-DiHelper([string]$Mode, [string]$DevicePath = '') {
 try { Add-Type -Language CSharp -IgnoreWarnings -ErrorAction Stop -TypeDefinition $src } catch { "ERR|compile: $($_.Exception.Message)"; exit 2 }
 if ($Mode -eq 'open') {
     "OPEN|$([DiProbe]::TryOpen($DevicePath, $false))|$([DiProbe]::TryOpen($DevicePath, $true))"
+    "CAPS|$([DiProbe]::ReadCaps($DevicePath))"
 } else {
     foreach ($d in @([DiProbe]::Enumerate())) { 'DEV|{0:X4}|{1:X4}|{2}' -f $d.Vid, $d.Pid, $d.Product }
     if ([DiProbe]::LastError) { "ERR|$([DiProbe]::LastError)" }
@@ -6044,6 +6118,43 @@ function Get-RegMultiString([string]$Path, [string]$Name) {
     try { return @((Get-ItemProperty -LiteralPath $Path -Name $Name -ErrorAction Stop).$Name) } catch { return @() }
 }
 
+# Turns "01:04|0|01:32/16,01:36/16" into readable lines, and adds likely causes DirectInput is known for
+function Get-HidCapsReport([string]$Caps, $Causes) {
+    $lines = @()
+    if ($Caps -like 'ERR*') { return @("[?] Couldn't read how the controller describes itself ($Caps).") }
+    $parts = $Caps -split '\|', 3
+    $top = $parts[0]; $buttons = [int]$parts[1]
+    $axes = @($parts[2] -split ',' | Where-Object { $_ })
+    $usageNames = @{
+        '01:30' = 'X'; '01:31' = 'Y'; '01:32' = 'Z'; '01:33' = 'Rx'; '01:34' = 'Ry'; '01:35' = 'Rz'
+        '01:36' = 'Slider'; '01:37' = 'Dial'; '01:38' = 'Wheel'; '01:39' = 'Hat switch'
+        '02:BA' = 'Rudder'; '02:BB' = 'Throttle'; '02:C4' = 'Accelerator'; '02:C5' = 'Brake'; '02:C8' = 'Steering'
+    }
+    $topName = switch ($top) { '01:04' { 'Joystick' } '01:05' { 'Gamepad' } '01:08' { 'Multi-axis controller' } default { "page/usage $top" } }
+    $axisNames = @($axes | ForEach-Object { $u = ($_ -split '/')[0]; $n = $usageNames[$u]; if ($n) { "$n ($($_ -split '/' | Select-Object -Last 1)-bit)" } else { "unknown $u" } })
+    $lines += "Device type: $topName ($top)"
+    $lines += "Reports: $($axes.Count) value(s): $(if ($axisNames.Count) { $axisNames -join ', ' } else { 'none' }); $buttons button(s)"
+    if ($top -notin @('01:04', '01:05', '01:08')) {
+        $lines += '[PROBLEM] It does not identify as a joystick or gamepad, so DirectInput skips it.'
+        $Causes.Add("The controller describes itself as $topName, not a joystick. Check the device type in the VPC Configuration tool.")
+    }
+    $unknown = @($axes | Where-Object { -not $usageNames[(($_ -split '/')[0])] })
+    if ($unknown.Count) {
+        $lines += "[!] $($unknown.Count) value(s) use usages DirectInput may not map: $($unknown -join ', ')"
+        $Causes.Add('Some axes use usages DirectInput may not understand. In the VPC Configuration tool, assign the pedal axes to standard axes such as Z, Rx, Ry, Rz or Slider.')
+    }
+    $sim = @($axes | Where-Object { $_ -like '02:*' })
+    if ($sim.Count -and $sim.Count -eq $axes.Count) {
+        $lines += '[!] Every axis uses Simulation usages (Rudder/Brake/etc.). DirectInput can be picky with these.'
+        $Causes.Add('All pedal axes use Simulation usages. Try switching them to standard axes (for example Rz for rudder, X/Y for toe brakes) in the VPC Configuration tool.')
+    }
+    if ($buttons -eq 0) {
+        $lines += '[!] The controller reports no buttons. On some PCs DirectInput leaves such devices out of Game Controllers.'
+        $Causes.Add('The pedals report no buttons. Adding one button (even unused) in the VPC Configuration tool is a known workaround, as is Reset cache for this controller afterwards.')
+    }
+    return $lines
+}
+
 function Invoke-ControllerDiagnosis($Row) {
     $dev = @($Row.Devices | Where-Object { $_.Status -eq 'Enabled' } | Select-Object -First 1)
     if ($dev.Count -eq 0) { $dev = @($Row.Devices | Select-Object -First 1) }
@@ -6084,6 +6195,8 @@ function Invoke-ControllerDiagnosis($Row) {
             elseif ($rw -eq 5) { $out.Add('[PROBLEM] Access denied when opening the controller. Something hides or blocks it (HidHide, HidGuardian or a filter driver).'); $causes.Add('The controller is blocked from normal programs (access denied).') }
             elseif ($rw -ne 0) { $out.Add("[?] Read/write open failed with error $rw.") }
             else { $out.Add('[OK] The controller can be opened normally.') }
+            $capsLine = @(@($open) | Where-Object { $_ -like 'CAPS|*' } | Select-Object -First 1)
+            if ($capsLine.Count) { foreach ($l in @(Get-HidCapsReport ($capsLine[0].Substring(5)) $causes)) { $out.Add($l) } }
             $out.Add('')
         }
 
