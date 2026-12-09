@@ -36,7 +36,7 @@
 #>
 
 # Bump this before publishing a new release: running copies compare it with the published script to detect updates.
-$script:AppVersion  = '6.2.1'
+$script:AppVersion  = '6.2.2'
 $script:AppName     = 'Controller Profile Monitor'
 # Published copy of this script, used by Check for Updates (and as the install source when run via irm | iex).
 $script:RepoScriptUrl = 'https://raw.githubusercontent.com/ranalli/Hardware-Profile-Switcher/refs/heads/main/ControllerProfileMonitor.ps1'
@@ -4921,8 +4921,28 @@ function Fill-PathList($ListBox, $Paths) {
 # ---------- Controllers page ----------
 function Get-CheckedControllerOrder {
     $ids = @()
-    foreach ($it in $script:UI.CtlList.Items) { if ($it.Checked) { $ids += [string]$it.Tag } }
+    $lv = $script:UI.CtlList
+    for ($i = 0; $i -lt $lv.Items.Count; $i++) {
+        $it = $lv.Items[$i]
+        if ($it -and $it.Checked -and $it.Tag) { $ids += [string]$it.Tag }
+    }
     return $ids
+}
+
+# True only when the Controllers page really differs from what is saved for the profile.
+# (A flag set by tick events isn't reliable: Windows re-sends ticks when it creates or rebuilds the list.)
+function Test-ControllerPageDirty {
+    $ui = $script:UI
+    if (-not $ui -or -not $ui.Ready) { return $false }
+    $p = $ui.EditorProfile
+    if (-not $p) { return $false }
+    if ([bool]$ui.CtlEnforce.Checked -ne [bool]$p.EnforceDeviceOrder) { return $true }
+    if ([int]$ui.CtlDelay.Value -ne [Math]::Max(100, [Math]::Min(5000, [int]$p.DeviceOrderDelayMs))) { return $true }
+    $now = @(Get-CheckedControllerOrder)
+    $saved = @($p.DeviceIds | Where-Object { $_ })
+    if ($now.Count -ne $saved.Count) { return $true }
+    for ($i = 0; $i -lt $now.Count; $i++) { if ([string]$now[$i] -ine [string]$saved[$i]) { return $true } }
+    return $false
 }
 
 function Update-ControllerOrderNumbers {
@@ -4941,7 +4961,7 @@ function Fill-ControllerList([switch]$FromProfile) {
     $p = $ui.EditorProfile
     $lv = $ui.CtlList
     # Keep unsaved ticks/order when the list is only being refreshed by a new scan
-    $order = if (-not $FromProfile -and $ui.CtlDirty) { @(Get-CheckedControllerOrder) } elseif ($p) { @($p.DeviceIds) } else { @() }
+    $order = if (-not $FromProfile -and (Test-ControllerPageDirty)) { @(Get-CheckedControllerOrder) } elseif ($p) { @($p.DeviceIds) } else { @() }
     $ui.SuppressCheck = $true
     $lv.BeginUpdate()
     try {
@@ -6384,7 +6404,7 @@ function Import-ProfilesFromUi {
 function Confirm-ControllerChanges {
     # Asks about unsaved controller ticks before the editor switches to another profile
     $ui = $script:UI
-    if (-not $ui.CtlDirty -or -not $ui.EditorProfile) { return }
+    if (-not $ui.EditorProfile -or -not (Test-ControllerPageDirty)) { $ui.CtlDirty = $false; return }
     $ans = [System.Windows.Forms.MessageBox]::Show("Save the controller changes for '$($ui.EditorProfile.Name)'?", $script:AppName,
         [System.Windows.Forms.MessageBoxButtons]::YesNo, [System.Windows.Forms.MessageBoxIcon]::Question)
     if ($ans -eq [System.Windows.Forms.DialogResult]::Yes) { Save-ControllerPage }
@@ -6537,7 +6557,7 @@ function Register-ManagerEvents {
             [void][System.Windows.Forms.MessageBox]::Show("'$($p.Name)' isn't active right now. Start one of its trigger programs or click 'Activate now (manual)' first, so its controllers are the ones in use.", $script:AppName)
             return
         }
-        if ($script:UI.CtlDirty) { Save-ControllerPage }
+        if (Test-ControllerPageDirty) { Save-ControllerPage }
         if (@($p.DeviceIds).Count -lt 2) {
             [void][System.Windows.Forms.MessageBox]::Show('Tick at least two controllers to set an order.', $script:AppName)
             return
