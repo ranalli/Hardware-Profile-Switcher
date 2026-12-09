@@ -36,7 +36,7 @@
 #>
 
 # Bump this before publishing a new release: running copies compare it with the published script to detect updates.
-$script:AppVersion  = '6.5.0'
+$script:AppVersion  = '6.5.1'
 $script:AppName     = 'Controller Profile Monitor'
 # Published copy of this script, used by Check for Updates (and as the install source when run via irm | iex).
 $script:RepoScriptUrl = 'https://raw.githubusercontent.com/ranalli/Hardware-Profile-Switcher/refs/heads/main/ControllerProfileMonitor.ps1'
@@ -4379,6 +4379,16 @@ function Get-OemDisplayName([string]$VidPid) {
     return ''
 }
 
+# Other HID interfaces of the same USB device that are still active (e.g. a dash's second interface)
+$script:PnpIfaceCache = $null
+function Get-OtherActiveInterfaces([string]$VidPid, [string[]]$ExcludeIds) {
+    if ($null -eq $script:PnpIfaceCache -or ([DateTime]::UtcNow - $script:PnpIfaceCache.Time).TotalSeconds -gt 10) {
+        $script:PnpIfaceCache = @{ Time = [DateTime]::UtcNow; List = @(Get-PnpDevice -PresentOnly -ErrorAction SilentlyContinue | Where-Object { $_.InstanceId -like 'HID\*' -and $_.Status -eq 'OK' }) }
+    }
+    $ex = @($ExcludeIds | ForEach-Object { $_.ToUpperInvariant() })
+    return @($script:PnpIfaceCache.List | Where-Object { $_.InstanceId.ToUpperInvariant().Contains($VidPid) -and $ex -notcontains $_.InstanceId.ToUpperInvariant() })
+}
+
 # One row per ID slot (1-16) plus rows for connected controllers that have no ID
 # ---------- Saved joystick IDs (DirectInput's per-model record) ----------
 # DirectInput remembers the joystick ID it gave each controller under
@@ -4675,6 +4685,11 @@ function Get-JoyIdRows {
         if (-not $oem) {
             $status = if ($r -eq 0) { 'In use (not in table)' } else { 'Empty' }
             $kind = if ($r -eq 0) { 'Other' } else { 'Empty' }
+        } elseif ($r -eq 0 -and $found.Count -gt 0 -and $enabled.Count -eq 0) {
+            # The controller is disabled, yet Windows still finds something at this ID: another interface of the same device
+            $other = @(Get-OtherActiveInterfaces $oem @($found | ForEach-Object { [string]$_.InstanceId }))
+            $what = if ($other.Count) { (@($other | ForEach-Object { $_.FriendlyName }) | Select-Object -Unique) -join ', ' } else { 'another part of the device' }
+            $status = "Disabled - but Windows still sees $what"; $kind = 'Partial'
         } elseif ($r -eq 0) {
             $status = 'OK'; $kind = 'OK'
         } elseif ($enabled.Count -gt 0) {
@@ -7149,6 +7164,7 @@ function Fill-JoyIdList {
                 'NoIdOk'    { $it.SubItems[1].ForeColor = $script:Theme.Ok }
                 'Duplicate' { $it.SubItems[1].ForeColor = $script:Theme.Warn }
                 'Stale'     { $it.SubItems[1].ForeColor = $script:Theme.Warn }
+                'Partial'   { $it.SubItems[1].ForeColor = $script:Theme.Warn }
                 default     { $it.SubItems[1].ForeColor = $script:Theme.Muted }
             }
             [void]$lv.Items.Add($it)
