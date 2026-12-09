@@ -36,7 +36,7 @@
 #>
 
 # Bump this before publishing a new release: running copies compare it with the published script to detect updates.
-$script:AppVersion  = '6.1.6'
+$script:AppVersion  = '6.1.7'
 $script:AppName     = 'Controller Profile Monitor'
 # Published copy of this script, used by Check for Updates (and as the install source when run via irm | iex).
 $script:RepoScriptUrl = 'https://raw.githubusercontent.com/ranalli/Hardware-Profile-Switcher/refs/heads/main/ControllerProfileMonitor.ps1'
@@ -5450,9 +5450,33 @@ function Fill-JoyCombo {
     Set-JoySelection
 }
 
-function Start-JoyTest {
+# Shows whether the reader is running and enables the controls that need it
+function Update-JoyReaderUi {
+    $ui = $script:UI
+    if (-not $script:JoyAvailable -or -not $ui -or -not $ui.BtnJoyReader) { return }
+    $on = [bool]$ui.JoyRunning
+    $ui.BtnJoyReader.Text = if ($on) { 'Stop reader' } else { 'Start reader' }
+    if ($on) {
+        $ui.JoyReaderState.Text = 'Reader: running'
+        $ui.JoyReaderState.ForeColor = $script:Theme.Ok
+        $ui.JoyView.EmptyText = "Pick a controller above. If yours isn't listed, move a stick or press a button."
+        $ui.BtnJoyRefresh.Enabled = $true
+        $ui.JoyAll.Enabled = $true
+    } else {
+        $ui.JoyReaderState.Text = if ($ui.JoyUserStopped) { 'Reader: stopped' } else { 'Reader: not started' }
+        $ui.JoyReaderState.ForeColor = $script:Theme.Muted
+        $ui.JoyView.DeviceKeys = $null
+        $ui.JoyView.DeviceKey = ''
+        $ui.JoyView.EmptyText = 'The reader is stopped, so controllers are not being read. Click Start reader to begin again.'
+        foreach ($c in @($ui.JoyCombo, $ui.BtnJoyRefresh, $ui.BtnJoyReset, $ui.BtnJoyRumble, $ui.JoyAll, $ui.JoyProfile)) { $c.Enabled = $false }
+        $ui.JoyView.Invalidate()
+    }
+}
+
+function Start-JoyTest([switch]$Force) {
     $ui = $script:UI
     if (-not $script:JoyAvailable) { return }
+    if ($ui.JoyUserStopped -and -not $Force) { Update-JoyReaderUi; return }   # stopped by the user: stay stopped
     if ($ui.JoyRunning) {
         # Coming back to the tab: the reader kept running, just resume the view
         if (-not $ui.JoyViewing) {
@@ -5461,6 +5485,7 @@ function Start-JoyTest {
             [PushToTalk]::KeyEventsEnabled = $ui.JoyKeys.Checked
             $ui.JoyView.StartView()
             $ui.JoyTimer.Start()
+            Update-JoyReaderUi
             Fill-JoyProfileCombo
             Fill-JoyCombo
         }
@@ -5478,6 +5503,7 @@ function Start-JoyTest {
     [PushToTalk]::KeyEventsEnabled = $ui.JoyKeys.Checked
     $ui.JoyView.StartView()
     $ui.JoyTimer.Start()
+    Update-JoyReaderUi
     Fill-JoyProfileCombo
     Fill-JoyCombo
     Write-Log 'Controller test started.' 'Debug'
@@ -5500,6 +5526,7 @@ function Stop-JoyTest {
     try { $ui.JoyView.StopView(); $ui.JoyTimer.Stop() } catch { }
     [PushToTalk]::KeyEventsEnabled = $false
     [JoyMonitor]::Stop()
+    Update-JoyReaderUi
     Write-Log 'Controller test stopped.' 'Debug'
 }
 
@@ -5544,7 +5571,7 @@ function Initialize-ManagerWindow {
     $ui.SuppressSelect = $false; $ui.SuppressCheck = $false; $ui.CtlDirty = $false
     $ui.ScanRunning = $false; $ui.ScanWasAll = $false; $ui.EditorProfile = $null
     $ui.PlanCache = $null; $ui.TweaksLoaded = $false
-    $ui.JoyRunning = $false; $ui.JoyViewing = $false; $ui.JoySuppress = $false; $ui.JoyVersion = -1; $ui.JoyWantInstance = $null
+    $ui.JoyRunning = $false; $ui.JoyViewing = $false; $ui.JoyUserStopped = $false; $ui.JoySuppress = $false; $ui.JoyVersion = -1; $ui.JoyWantInstance = $null
     $ui.JoyComboKeys = [System.Collections.ArrayList]::new()
     $ui.JoyShownKeys = @(); $ui.JoyLastActive = $null
     $ui.SuppressTweak = $false; $ui.TweakBusy = $false; $ui.TweakDblClick = $false
@@ -5765,6 +5792,9 @@ function Initialize-ManagerWindow {
     $ui.JoyAll.Text = 'Display all joystick axes enabled for this profile:'; $ui.JoyAll.Location = UiPt 12 47; $ui.JoyAll.Size = UiSz 330 22
     $ui.JoyProfile = New-Object System.Windows.Forms.ComboBox
     $ui.JoyProfile.DropDownStyle = 'DropDownList'; $ui.JoyProfile.Location = UiPt 346 45; $ui.JoyProfile.Size = UiSz 260 24
+    $ui.BtnJoyReader = New-UiButton 'Stop reader' 622 42 120 30
+    $ui.JoyReaderState = New-UiLabel 'Reader: not started' 752 48 340 20
+    $ui.JoyReaderState.Font = $ui.FontBold; $ui.JoyReaderState.ForeColor = $script:Theme.Muted
     $jh = New-UiLabel "Reads controllers directly, so it keeps working while a game has focus. Controllers disabled by the active profile won't appear. Xbox-style controllers also get a rumble test." 12 78 ($W - 24) 20 'Top,Left,Right'
     $jh.ForeColor = $script:Theme.Muted
     $evW = 340
@@ -5778,7 +5808,7 @@ function Initialize-ManagerWindow {
     $ui.JoyEvents.IntegralHeight = $false; $ui.JoyEvents.HorizontalScrollbar = $true; $ui.JoyEvents.Font = $ui.FontSmall
     $ui.BtnJoyClear = New-UiButton 'Clear' ($W - 12 - $evW) ($H - 40) 90 30 'Bottom,Right'
     $ui.BtnJoyCopy = New-UiButton 'Copy events' ($W - 12 - $evW + 96) ($H - 40) 110 30 'Bottom,Right'
-    $cTest.Controls.AddRange(@($ui.JoyCombo, $ui.BtnJoyRefresh, $ui.BtnJoyReset, $ui.BtnJoyRumble, $ui.JoyKeys, $ui.JoyAll, $ui.JoyProfile, $jh, $ui.JoyPanel, $lje, $ui.JoyEvents, $ui.BtnJoyClear, $ui.BtnJoyCopy))
+    $cTest.Controls.AddRange(@($ui.JoyCombo, $ui.BtnJoyRefresh, $ui.BtnJoyReset, $ui.BtnJoyRumble, $ui.JoyKeys, $ui.JoyAll, $ui.JoyProfile, $ui.BtnJoyReader, $ui.JoyReaderState, $jh, $ui.JoyPanel, $lje, $ui.JoyEvents, $ui.BtnJoyClear, $ui.BtnJoyCopy))
     if ($script:JoyAvailable) {
         $ui.JoyView = New-Object JoystickView
         $ui.JoyView.Dock = 'Top'; $ui.JoyView.Height = 400; $ui.JoyView.Font = $ui.Font
@@ -5787,7 +5817,7 @@ function Initialize-ManagerWindow {
         $jerr = New-UiLabel "The controller test couldn't be loaded on this PC:`n$($script:JoyError)" 12 12 700 120
         $jerr.ForeColor = $script:Theme.Bad
         $ui.JoyPanel.Controls.Add($jerr)
-        foreach ($jc in @($ui.JoyCombo, $ui.BtnJoyRefresh, $ui.BtnJoyReset, $ui.BtnJoyRumble, $ui.JoyKeys, $ui.JoyAll, $ui.JoyProfile)) { $jc.Enabled = $false }
+        foreach ($jc in @($ui.JoyCombo, $ui.BtnJoyRefresh, $ui.BtnJoyReset, $ui.BtnJoyRumble, $ui.JoyKeys, $ui.JoyAll, $ui.JoyProfile, $ui.BtnJoyReader)) { $jc.Enabled = $false }
     }
     $ui.JoyTimer = New-Object System.Windows.Forms.Timer
     $ui.JoyTimer.Interval = 100
@@ -6333,7 +6363,20 @@ function Register-ManagerEvents {
     $ui.JoyCombo.Add_SelectedIndexChanged({ if (-not $script:UI.JoySuppress -and $script:JoyAvailable) { Set-JoySelection } })
     $ui.BtnJoyRefresh.Add_Click({
         Stop-JoyTest
-        Start-JoyTest
+        Start-JoyTest -Force
+    })
+    $ui.BtnJoyReader.Add_Click({
+        if ($script:UI.JoyRunning) {
+            $script:UI.JoyUserStopped = $true
+            Stop-JoyTest
+            $script:UI.StatusText.Text = 'Controller reader stopped.'
+            Write-Log 'Controller reader stopped by user.'
+        } else {
+            $script:UI.JoyUserStopped = $false
+            Start-JoyTest -Force
+            $script:UI.StatusText.Text = 'Controller reader started.'
+            Write-Log 'Controller reader started by user.'
+        }
     })
     $ui.BtnJoyReset.Add_Click({
         if ($script:UI.JoyAll.Checked) { foreach ($k in @($script:UI.JoyShownKeys)) { [JoyMonitor]::ResetStats([string]$k) } }
