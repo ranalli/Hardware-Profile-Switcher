@@ -36,7 +36,7 @@
 #>
 
 # Bump this before publishing a new release: running copies compare it with the published script to detect updates.
-$script:AppVersion  = '6.4.7'
+$script:AppVersion  = '6.4.8'
 $script:AppName     = 'Controller Profile Monitor'
 # Published copy of this script, used by Check for Updates (and as the install source when run via irm | iex).
 $script:RepoScriptUrl = 'https://raw.githubusercontent.com/ranalli/Hardware-Profile-Switcher/refs/heads/main/ControllerProfileMonitor.ps1'
@@ -4723,6 +4723,68 @@ function Move-JoySlot([int]$From, [int]$To) {
     }
 }
 
+# Gives one connected controller a specific joystick ID (1-16). Whoever holds that ID gets the controller's old ID
+# (or the first free one). Updates DirectInput's saved IDs and the ID table, then reconnects both.
+function Move-ControllerToId($Row, [int]$To) {
+    $dev = @($Row.Devices | Sort-Object @{ Expression = { if ($_.Status -eq 'Enabled') { 0 } else { 1 } } } | Select-Object -First 1)
+    if ($dev.Count -eq 0) { return }
+    $dev = $dev[0]
+    $saved = @(Get-SavedJoyIds)
+    $fromId = Get-DeviceJoyId ([string]$dev.InstanceId)
+    if ($null -eq (Get-DeviceCalibEntry ([string]$dev.InstanceId))) {
+        [void][System.Windows.Forms.MessageBox]::Show("Windows hasn't created a saved ID for $($dev.ActualProductName) yet, so it can't be moved. Open Game Controllers once with it connected, then try again.", $script:AppName)
+        return
+    }
+    $occ = @($saved | Where-Object { $null -ne $_.Id -and [int]$_.Id -eq ($To - 1) -and $_.Device.InstanceId -ne $dev.InstanceId } | Select-Object -First 1)
+    $occNew = $null
+    if ($occ.Count) {
+        if ($null -ne $fromId -and [int]$fromId -ne ($To - 1)) { $occNew = [int]$fromId }
+        else {
+            $used = @($saved | Where-Object { $null -ne $_.Id -and $_.Device.InstanceId -ne $dev.InstanceId -and $_.Device.InstanceId -ne $occ[0].Device.InstanceId } | ForEach-Object { [int]$_.Id }) + @($To - 1)
+            $occNew = Get-FreeJoyId $used
+        }
+    }
+    $what = "Give $($dev.ActualProductName) joystick ID $To"
+    if ($occ.Count) { $what += "; $($occ[0].Device.ActualProductName) moves from ID $To to ID $($occNew + 1)" }
+    if (-not (Confirm-Action 'Joystick IDs' "$what?`n`nBoth controllers reconnect briefly. Games that bind by joystick number may need bindings checked. A backup is saved first.")) { return }
+    $vps = @(@($dev.VidPid) + @($occ | ForEach-Object { $_.Device.VidPid }) | Where-Object { $_ } | ForEach-Object { ([string]$_).ToUpperInvariant() } | Select-Object -Unique)
+    [void](Backup-JoyRegistry "setid$To" $vps)
+    Invoke-WithPollerHeld {
+        $devs = @($dev) + @($occ | ForEach-Object { $_.Device })
+        $on = @($devs | Where-Object { $_.Status -eq 'Enabled' })
+        foreach ($d in $on) { Disable-PnpDevice -InstanceId ([string]$d.InstanceId) -Confirm:$false -ErrorAction SilentlyContinue }
+        Set-DeviceJoyId ([string]$dev.InstanceId) ($To - 1)
+        if ($occ.Count -and $null -ne $occNew) { Set-DeviceJoyId ([string]$occ[0].Device.InstanceId) $occNew }
+        Write-Log "Joystick IDs: $what."
+        # Line the table up with the new saved IDs (as if every listed controller were enabled)
+        $align = @(Get-JoyTableAlignment $null)
+        $table = Read-JoyTable (@(Get-JoyTableRoots)[0])
+        $extra = @()
+        foreach ($d in $devs) {
+            if (@($align | Where-Object { $_.Device.InstanceId -eq $d.InstanceId }).Count) { continue }
+            $sv = Get-DeviceJoyId ([string]$d.InstanceId)
+            $vp = ([string]$d.VidPid).ToUpperInvariant()
+            $extra += [pscustomobject]@{ Device = $d; VidPid = $vp; Saved = $sv; Slot = $(if ($null -ne $sv) { [int]$sv + 1 } else { 0 }); SlotOwner = ''; HomeSlots = @($table.Keys | Where-Object { $table[$_].OEMName -eq $vp }); Visible = $false; Aligned = $false }
+        }
+        Sync-JoyTableToSavedIds (@($align) + @($extra))
+        [void](Invoke-DiHelper 'notify')
+        Start-Sleep -Milliseconds 500
+        foreach ($d in ($on | Sort-Object @{ Expression = { if ($_.InstanceId -eq $dev.InstanceId) { 0 } else { 1 } } })) {
+            Enable-PnpDevice -InstanceId ([string]$d.InstanceId) -Confirm:$false -ErrorAction SilentlyContinue
+            $until = [DateTime]::UtcNow.AddMilliseconds(2000)
+            while ([DateTime]::UtcNow -lt $until) { [System.Windows.Forms.Application]::DoEvents(); Start-Sleep -Milliseconds 25 }
+        }
+    }
+    $di = Get-DirectInputVidPids -Fresh
+    $lines = @()
+    foreach ($d in @(@($dev) + @($occ | ForEach-Object { $_.Device }))) {
+        $now = Get-DeviceJoyId ([string]$d.InstanceId)
+        $seen = ($null -ne $di -and @($di | Where-Object { $_ -eq ([string]$d.VidPid).ToUpperInvariant() }).Count -gt 0)
+        $lines += "$($d.ActualProductName): saved ID $(if ($null -ne $now) { $now + 1 } else { 'none' }), $(if ($seen) { 'games see it' } else { 'games do NOT see it' })"
+    }
+    [void][System.Windows.Forms.MessageBox]::Show(($lines -join "`n"), "$($script:AppName) - ID changed")
+}
+
 function Clear-JoySlotFromUi([int]$Slot) {
     $row = @(Get-JoyIdRows) | Where-Object { $_.Slot -eq $Slot } | Select-Object -First 1
     if (-not $row -or -not $row.VidPid) { return }
@@ -7030,8 +7092,9 @@ function Update-JoyIdButtons {
     $ui = $script:UI
     $r = Get-SelectedJoyIdRow
     $hasEntry = ($r -and $r.Slot -gt 0 -and $r.VidPid)
-    $ui.BtnIdMove.Enabled = [bool]$hasEntry
-    $ui.IdMoveTo.Enabled = [bool]$hasEntry
+    $canMove = ($hasEntry -or ($r -and @($r.Devices).Count -gt 0))
+    $ui.BtnIdMove.Enabled = [bool]$canMove
+    $ui.IdMoveTo.Enabled = [bool]$canMove
     $ui.BtnIdClear.Enabled = [bool]$hasEntry
     $ui.BtnIdReset.Enabled = [bool]($r -and $r.VidPid)
     $ui.BtnIdDiag.Enabled = [bool]($r -and $r.VidPid)
@@ -8304,10 +8367,11 @@ function Register-ManagerEvents {
     $ui.BtnIdRefresh.Add_Click({ Refresh-JoyIds $true })
     $ui.BtnIdMove.Add_Click({
         $r = Get-SelectedJoyIdRow
-        if (-not $r -or $r.Slot -lt 1) { return }
+        if (-not $r) { return }
         $to = $script:UI.IdMoveTo.SelectedIndex + 1
-        if ($to -eq $r.Slot) { [void][System.Windows.Forms.MessageBox]::Show("It's already ID $to. Pick a different ID.", $script:AppName); return }
-        Invoke-JoyIdAction { Move-JoySlot $r.Slot $to }
+        if ($r.Slot -gt 0 -and $to -eq $r.Slot) { [void][System.Windows.Forms.MessageBox]::Show("It's already ID $to. Pick a different ID.", $script:AppName); return }
+        if (@($r.Devices).Count -gt 0) { Invoke-JoyIdAction { Move-ControllerToId $r $to } }
+        elseif ($r.Slot -gt 0) { Invoke-JoyIdAction { Move-JoySlot $r.Slot $to } }
     })
     $ui.BtnIdClear.Add_Click({
         $r = Get-SelectedJoyIdRow
