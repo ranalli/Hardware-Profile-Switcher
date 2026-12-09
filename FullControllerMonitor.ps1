@@ -1,22 +1,82 @@
-﻿#Requires -Version 5.1
+#Requires -Version 5.1
 <#
   ControllerProfileMonitor.ps1
   Dynamic System Tray application for managing custom hardware & game controller profiles.
+  - Manager window (tray double-click or 'Open Manager...'): Profiles, Devices, Audio, Mic Hotkeys, Tweaks and Log
+    tabs. Slow scans run in the background with progress bars.
+  - Controller order: a profile can re-enable its controllers one by one in a set order when it activates, which
+    sets the order games and joy.cpl number them in.
+  - Per-profile performance options while active: power plan, USB selective suspend off, mouse acceleration off,
+    DNS flush, trigger program priority, and apps to close (restarted afterwards). All put back when it ends.
+  - System-wide tweaks (Tweaks tab) with backup and revert: Game Mode, Game DVR off, MMCSS games priority, network
+    throttling off, Nagle off, USB selective suspend off, mouse acceleration off, Ultimate Performance plan.
+  - Import / export profiles, duplicate, reorder, profile change notifications.
   - Create custom named profiles (e.g., Space, Racing, Flight, Arcade).
-  - Snapshot currently enabled HID-compliant game controllers to any profile.
+  - Select specific game controllers by their actual USB/bus-reported product names for any profile.
   - Assign trigger executables (.exe) to automatically activate a profile when launched.
   - Assign optional secondary applications (.exe) to launch when a profile activates and close when it deactivates.
-  - Add or remove trigger executables, secondary apps, or entire profiles dynamically via the tray menu.
+  - Add or remove controllers, trigger executables, secondary apps, or entire profiles dynamically via the tray menu.
   - Toggle any profile manually on-demand from the right-click menu.
+  - Optionally set Windows' default audio OUTPUT and INPUT devices per profile. When no trigger exe is running
+    and no profile is active, Windows returns to a MAIN DEFAULT output/input that you choose.
+  - Mic hotkeys: pick any number of audio inputs (mics, line-in, etc.) and control them with hotkeys in one of three
+    modes: Push-to-Talk (muted until held), Push-to-Mute (live until held) or Toggle (each press flips muted/live).
+    Unlimited hotkeys (keyboard keys with optional Ctrl/Shift/Alt/Win modifiers, modifier keys on their own, or
+    middle/side mouse buttons), plus a 0-1000 ms release delay. Global settings apply by default; each profile can use
+    the global settings, its own custom settings (including its own mode), or turn mic hotkeys off.
+  - Settings (tray menu > Settings...): Launch at Startup, update checks, automatic installs and log level
+    (Disabled / Info / Debug).
+  - First run: saves a copy to %LOCALAPPDATA%\SCMonitor, adds a Desktop shortcut and shows a Welcome window
+    (Launch at Startup, Check for updates at startup, Install updates automatically).
+  - Updates: "Check for Updates..." compares $script:AppVersion (below) with the copy on GitHub. When you publish a
+    new copy, bump $script:AppVersion in it so existing installs see the update.
 #>
 
-$script:IconRepoUrl = 'https://raw.githubusercontent.com/ranalli/Star-Citizen---VIRPL-Controller-enabler/refs/heads/main/sc.ico'
+# Bump this before publishing a new release: running copies compare it with the published script to detect updates.
+$script:AppVersion  = '6.1.0'
+$script:AppName     = 'Controller Profile Monitor'
+# Published copy of this script, used by Check for Updates (and as the install source when run via irm | iex).
+$script:RepoScriptUrl = 'https://raw.githubusercontent.com/ranalli/Hardware-Profile-Switcher/refs/heads/main/ControllerProfileMonitor.ps1'
+$script:IconRepoUrl = 'https://raw.githubusercontent.com/ranalli/Hardware-Profile-Switcher/refs/heads/main/855898.ico'
 $script:AppDir      = Join-Path $env:LOCALAPPDATA 'SCMonitor'
 $script:LocalPs1    = Join-Path $script:AppDir 'ControllerProfileMonitor.ps1'
 $script:ConfigPath  = Join-Path $script:AppDir 'profiles_config.json'
 $script:LogPath     = Join-Path $script:AppDir 'service_log.txt'
 $script:TaskName    = 'ControllerProfileMonitor'
 $script:PollMs      = 3000
+$script:DesktopLnk  = Join-Path ([Environment]::GetFolderPath('Desktop')) "$($script:AppName).lnk"
+
+# Audio: also set the "Default Communication Device" role when switching (set $false to leave that role alone)
+$script:AudioSetCommunicationsDevice = $true
+
+# Resolve source script path immediately at top-level execution
+$script:SourceScriptPath = $null
+foreach ($candidate in @(
+    $PSCommandPath,
+    $MyInvocation.MyCommand.Path,
+    $script:MyInvocation.MyCommand.Path
+)) {
+    if (-not [string]::IsNullOrWhiteSpace($candidate) -and (Test-Path -LiteralPath $candidate)) {
+        $script:SourceScriptPath = (Resolve-Path -LiteralPath $candidate).ProviderPath
+        break
+    }
+}
+
+if (-not $script:SourceScriptPath) {
+    $cmdLine = [Environment]::CommandLine
+    if ($cmdLine -match '(?i)-File\s+(?:"([^"]+\.ps1)"|([^\s]+\.ps1))') {
+        $extracted = if ($Matches[1]) { $Matches[1] } else { $Matches[2] }
+        if (Test-Path -LiteralPath $extracted) {
+            $script:SourceScriptPath = (Resolve-Path -LiteralPath $extracted).ProviderPath
+        }
+    }
+}
+
+$script:CapturedScriptBody = if ($MyInvocation.MyCommand.ScriptBlock) {
+    $MyInvocation.MyCommand.ScriptBlock.ToString()
+} else {
+    $null
+}
 
 # ---------- Auto-elevate (required for PnP device toggling & Scheduled Task) ----------
 $isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole(
@@ -24,10 +84,19 @@ $isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIden
 )
 
 if (-not $isAdmin) {
-    if ($PSCommandPath -and (Test-Path $PSCommandPath)) {
+    if ($script:SourceScriptPath -and (Test-Path -LiteralPath $script:SourceScriptPath)) {
         Start-Process powershell.exe -Verb RunAs -ArgumentList @(
             '-NoProfile', '-ExecutionPolicy', 'Bypass', '-WindowStyle', 'Hidden',
-            '-File', "`"$PSCommandPath`""
+            '-File', "`"$($script:SourceScriptPath)`""
+        )
+    } elseif ($script:CapturedScriptBody) {
+        if (-not (Test-Path -LiteralPath $script:AppDir)) {
+            New-Item -ItemType Directory -Path $script:AppDir -Force | Out-Null
+        }
+        Set-Content -LiteralPath $script:LocalPs1 -Value $script:CapturedScriptBody -Encoding UTF8
+        Start-Process powershell.exe -Verb RunAs -ArgumentList @(
+            '-NoProfile', '-ExecutionPolicy', 'Bypass', '-WindowStyle', 'Hidden',
+            '-File', "`"$($script:LocalPs1)`""
         )
     } else {
         Add-Type -AssemblyName System.Windows.Forms
@@ -65,12 +134,771 @@ public static class Win32Console
     [DllImport("user32.dll")]   static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
     public static void Hide() { IntPtr h = GetConsoleWindow(); if (h != IntPtr.Zero) ShowWindow(h, 0); }
 }
+
+// Mouse acceleration ("Enhance pointer precision"): SPI_GETMOUSE / SPI_SETMOUSE take {threshold1, threshold2, acceleration}
+public static class Win32Tweaks
+{
+    [DllImport("user32.dll", SetLastError = true)]
+    static extern bool SystemParametersInfo(uint action, uint param, int[] values, uint winIni);
+
+    public static int[] GetMouse()
+    {
+        int[] v = new int[3];
+        if (!SystemParametersInfo(0x0003, 0, v, 0)) return null;
+        return v;
+    }
+
+    public static bool SetMouse(int threshold1, int threshold2, int accel)
+    {
+        int[] v = new int[] { threshold1, threshold2, accel };
+        return SystemParametersInfo(0x0004, 0, v, 0x01 | 0x02);   // SPIF_UPDATEINIFILE | SPIF_SENDCHANGE
+    }
+}
 '@
 
 [Win32Console]::Hide()
 
+# ---------- Native audio endpoint enumeration & default switching (Core Audio + IPolicyConfig) ----------
+Add-Type -Language CSharp -IgnoreWarnings -TypeDefinition @'
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.Runtime.InteropServices;
+using System.Text;
+using System.Threading;
+
+public class AudioEndpoint
+{
+    public string Id;
+    public string Name;
+}
+
+[StructLayout(LayoutKind.Sequential)]
+internal struct AudioPropertyKey
+{
+    public Guid fmtid;
+    public uint pid;
+}
+
+// Padded so it is large enough for the native PROPVARIANT on both x86 (16 bytes) and x64 (24 bytes)
+[StructLayout(LayoutKind.Explicit)]
+internal struct AudioPropVariant
+{
+    [FieldOffset(0)]  public ushort vt;
+    [FieldOffset(8)]  public IntPtr pointerValue;
+    [FieldOffset(16)] public IntPtr padding;
+}
+
+[ComImport, Guid("A95664D2-9614-4F35-A746-DE8DB63617E6"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+internal interface IAudioMMDeviceEnumerator
+{
+    [PreserveSig] int EnumAudioEndpoints(int dataFlow, int stateMask, out IAudioMMDeviceCollection devices);
+    [PreserveSig] int GetDefaultAudioEndpoint(int dataFlow, int role, out IAudioMMDevice endpoint);
+    [PreserveSig] int GetDevice([MarshalAs(UnmanagedType.LPWStr)] string id, out IAudioMMDevice device);
+    [PreserveSig] int RegisterEndpointNotificationCallback(IntPtr client);
+    [PreserveSig] int UnregisterEndpointNotificationCallback(IntPtr client);
+}
+
+[ComImport, Guid("0BD7A1BE-7A1A-44DB-8397-CC5392387B5E"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+internal interface IAudioMMDeviceCollection
+{
+    [PreserveSig] int GetCount(out int count);
+    [PreserveSig] int Item(int index, out IAudioMMDevice device);
+}
+
+[ComImport, Guid("D666063F-1587-4E43-81F1-B948E807363F"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+internal interface IAudioMMDevice
+{
+    [PreserveSig] int Activate(ref Guid iid, int clsCtx, IntPtr activationParams, [MarshalAs(UnmanagedType.IUnknown)] out object iface);
+    [PreserveSig] int OpenPropertyStore(int access, out IAudioPropertyStore properties);
+    [PreserveSig] int GetId([MarshalAs(UnmanagedType.LPWStr)] out string id);
+    [PreserveSig] int GetState(out int state);
+}
+
+[ComImport, Guid("886D8EEB-8CF2-4446-8D02-CDBA1DBDCF99"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+internal interface IAudioPropertyStore
+{
+    [PreserveSig] int GetCount(out int count);
+    [PreserveSig] int GetAt(int index, out AudioPropertyKey key);
+    [PreserveSig] int GetValue(ref AudioPropertyKey key, out AudioPropVariant value);
+}
+
+// Undocumented but long-stable interface used by the Windows Sound control panel.
+// Slots 1-10 are placeholders that preserve the vtable layout; only SetDefaultEndpoint is called.
+[ComImport, Guid("F8679F50-850A-41CF-9C72-430F290290C8"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+internal interface IAudioPolicyConfig
+{
+    [PreserveSig] int Slot1();
+    [PreserveSig] int Slot2();
+    [PreserveSig] int Slot3();
+    [PreserveSig] int Slot4();
+    [PreserveSig] int Slot5();
+    [PreserveSig] int Slot6();
+    [PreserveSig] int Slot7();
+    [PreserveSig] int Slot8();
+    [PreserveSig] int Slot9();
+    [PreserveSig] int Slot10();
+    [PreserveSig] int SetDefaultEndpoint([MarshalAs(UnmanagedType.LPWStr)] string deviceId, int role);
+}
+
+// IAudioEndpointVolume - used by push-to-talk to mute / unmute capture endpoints.
+[ComImport, Guid("5CDF2C82-841E-4546-9722-0CF74078229A"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+internal interface IAudioEndpointVolumeCtl
+{
+    [PreserveSig] int RegisterControlChangeNotify(IntPtr notify);
+    [PreserveSig] int UnregisterControlChangeNotify(IntPtr notify);
+    [PreserveSig] int GetChannelCount(out uint count);
+    [PreserveSig] int SetMasterVolumeLevel(float levelDb, ref Guid eventContext);
+    [PreserveSig] int SetMasterVolumeLevelScalar(float level, ref Guid eventContext);
+    [PreserveSig] int GetMasterVolumeLevel(out float levelDb);
+    [PreserveSig] int GetMasterVolumeLevelScalar(out float level);
+    [PreserveSig] int SetChannelVolumeLevel(uint channel, float levelDb, ref Guid eventContext);
+    [PreserveSig] int SetChannelVolumeLevelScalar(uint channel, float level, ref Guid eventContext);
+    [PreserveSig] int GetChannelVolumeLevel(uint channel, out float levelDb);
+    [PreserveSig] int GetChannelVolumeLevelScalar(uint channel, out float level);
+    [PreserveSig] int SetMute([MarshalAs(UnmanagedType.Bool)] bool mute, ref Guid eventContext);
+    [PreserveSig] int GetMute([MarshalAs(UnmanagedType.Bool)] out bool mute);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Push-to-talk engine.
+//  - A dedicated thread owns low-level keyboard (and, only when needed, mouse) hooks, so the
+//    PowerShell UI thread being busy (device polling, dialogs) never delays or drops key events.
+//  - A second worker thread does the actual mute/unmute calls and the release-delay timing.
+//  - Keys are never swallowed: the hotkey still reaches the game / app.
+// ---------------------------------------------------------------------------------------------
+public static class PushToTalk
+{
+    delegate IntPtr LowLevelProc(int nCode, IntPtr wParam, IntPtr lParam);
+
+    [StructLayout(LayoutKind.Sequential)]
+    struct KbdLLHookStruct { public uint vkCode; public uint scanCode; public uint flags; public uint time; public IntPtr dwExtraInfo; }
+
+    [StructLayout(LayoutKind.Sequential)]
+    struct MsLLHookStruct { public int x; public int y; public uint mouseData; public uint flags; public uint time; public IntPtr dwExtraInfo; }
+
+    [StructLayout(LayoutKind.Sequential)]
+    struct NativeMsg { public IntPtr hwnd; public uint message; public IntPtr wParam; public IntPtr lParam; public uint time; public int ptX; public int ptY; }
+
+    [DllImport("user32.dll", SetLastError = true)] static extern IntPtr SetWindowsHookEx(int idHook, LowLevelProc fn, IntPtr hMod, uint threadId);
+    [DllImport("user32.dll")] static extern bool UnhookWindowsHookEx(IntPtr hhk);
+    [DllImport("user32.dll")] static extern IntPtr CallNextHookEx(IntPtr hhk, int nCode, IntPtr wParam, IntPtr lParam);
+    [DllImport("user32.dll")] static extern int GetMessage(out NativeMsg msg, IntPtr hwnd, uint filterMin, uint filterMax);
+    [DllImport("user32.dll")] static extern bool PeekMessage(out NativeMsg msg, IntPtr hwnd, uint filterMin, uint filterMax, uint remove);
+    [DllImport("user32.dll")] static extern bool PostThreadMessage(uint threadId, uint msg, IntPtr wParam, IntPtr lParam);
+    [DllImport("user32.dll")] static extern uint MapVirtualKey(uint code, uint mapType);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetKeyNameText(int lParam, StringBuilder buffer, int size);
+    [DllImport("kernel32.dll")] static extern uint GetCurrentThreadId();
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode)] static extern IntPtr GetModuleHandle(string name);
+    [DllImport("winmm.dll")] static extern uint timeBeginPeriod(uint ms);
+    [DllImport("winmm.dll")] static extern uint timeEndPeriod(uint ms);
+
+    const int WH_KEYBOARD_LL = 13, WH_MOUSE_LL = 14;
+    const int WM_KEYDOWN = 0x0100, WM_KEYUP = 0x0101, WM_SYSKEYDOWN = 0x0104, WM_SYSKEYUP = 0x0105;
+    const int WM_MBUTTONDOWN = 0x0207, WM_MBUTTONUP = 0x0208, WM_XBUTTONDOWN = 0x020B, WM_XBUTTONUP = 0x020C;
+    const uint WM_QUIT = 0x0012, WM_APP_REFRESH = 0x8001;
+
+    public const int ModCtrl = 1, ModShift = 2, ModAlt = 4, ModWin = 8;
+    static readonly int[] ModifierVks = new int[] { 0x10, 0x11, 0x12, 0xA0, 0xA1, 0xA2, 0xA3, 0xA4, 0xA5, 0x5B, 0x5C };
+
+    static readonly Guid IID_EndpointVolume = new Guid("5CDF2C82-841E-4546-9722-0CF74078229A");
+    static readonly Guid CLSID_DeviceEnumerator = new Guid("BCDE0395-E52F-467C-8E3D-C4579291692E");
+
+    static readonly object sync = new object();
+    static readonly LowLevelProc kbProc = KeyboardProc;
+    static readonly LowLevelProc msProc = MouseProc;
+    static readonly ManualResetEvent hookReady = new ManualResetEvent(false);
+    static readonly Stopwatch clock = Stopwatch.StartNew();
+
+    static Thread hookThread, workerThread;
+    static volatile uint hookThreadId;
+    static IntPtr kbHook = IntPtr.Zero, msHook = IntPtr.Zero;
+    static bool started, shutdownRequested;
+
+    static readonly bool[] keyDown = new bool[256];
+
+    // Active configuration
+    static bool enabled;
+    static string[] deviceIds = new string[0];
+    static int[] hkVk = new int[0];
+    static int[] hkMods = new int[0];
+    static bool[] hkLatched = new bool[0];
+    static int delayMs = 150;
+    static int mode = ModePushToTalk;
+
+    // Hotkey modes
+    public const int ModePushToTalk = 0, ModePushToMute = 1, ModeToggle = 2;
+
+    // Runtime state
+    static bool talking, signal, configDirty;
+    static bool toggleOpen;              // Toggle mode: true = inputs live
+    static volatile bool micOpen;        // current applied state of the managed inputs (true = unmuted)
+    static volatile bool engineActive;   // true while inputs are being managed
+
+    public static bool IsMicOpen { get { return micOpen; } }
+    public static bool IsManaging { get { return engineActive; } }
+    static readonly HashSet<string> managed = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+    // Hotkey recording (used by the "Add Hotkey" dialog)
+    static bool capturing, captureReady;
+    static int captureVk, captureMods, captureLastMod;
+
+    public static bool HookInstalled { get { return kbHook != IntPtr.Zero; } }
+    public static bool IsTalking { get { lock (sync) { return talking; } } }
+
+    static int ModGroup(int vk)
+    {
+        switch (vk)
+        {
+            case 0x10: case 0xA0: case 0xA1: return ModShift;
+            case 0x11: case 0xA2: case 0xA3: return ModCtrl;
+            case 0x12: case 0xA4: case 0xA5: return ModAlt;
+            case 0x5B: case 0x5C: return ModWin;
+        }
+        return 0;
+    }
+
+    static int CurrentModsLocked()
+    {
+        int m = 0;
+        foreach (int vk in ModifierVks) if (keyDown[vk]) m |= ModGroup(vk);
+        return m;
+    }
+
+    static void UpdateTalkingLocked()
+    {
+        bool any = false;
+        for (int i = 0; i < hkLatched.Length; i++) { if (hkLatched[i]) { any = true; break; } }
+        if (any != talking)
+        {
+            // Toggle mode flips on each new press (key repeat is ignored because hotkeys latch).
+            if (any && enabled && mode == ModeToggle) toggleOpen = !toggleOpen;
+            talking = any;
+            signal = true;
+            Monitor.PulseAll(sync);
+        }
+    }
+
+    static void OnInput(int vk, bool isDown)
+    {
+        if (vk <= 0 || vk > 255) return;
+        lock (sync)
+        {
+            if (isDown)
+            {
+                if (capturing)
+                {
+                    if (ModGroup(vk) != 0) { captureLastMod = vk; }
+                    else
+                    {
+                        captureVk = vk; captureMods = CurrentModsLocked();
+                        captureReady = true; capturing = false;
+                    }
+                }
+                keyDown[vk] = true;
+                if (enabled)
+                {
+                    int mods = CurrentModsLocked();
+                    for (int i = 0; i < hkVk.Length; i++)
+                    {
+                        // Required modifiers must be held; extra modifiers are allowed (e.g. sprinting with Shift).
+                        if (!hkLatched[i] && hkVk[i] == vk && (mods & hkMods[i]) == hkMods[i]) hkLatched[i] = true;
+                    }
+                }
+            }
+            else
+            {
+                if (capturing && captureLastMod != 0 && vk == captureLastMod)
+                {
+                    // A modifier pressed and released on its own becomes the hotkey (e.g. "Left Ctrl").
+                    captureVk = vk; captureMods = CurrentModsLocked() & ~ModGroup(vk);
+                    captureReady = true; capturing = false;
+                }
+                keyDown[vk] = false;
+                for (int i = 0; i < hkVk.Length; i++) { if (hkVk[i] == vk) hkLatched[i] = false; }
+            }
+            UpdateTalkingLocked();
+        }
+    }
+
+    static IntPtr KeyboardProc(int nCode, IntPtr wParam, IntPtr lParam)
+    {
+        if (nCode >= 0)
+        {
+            int msg = wParam.ToInt32();
+            if (msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN || msg == WM_KEYUP || msg == WM_SYSKEYUP)
+            {
+                KbdLLHookStruct data = (KbdLLHookStruct)Marshal.PtrToStructure(lParam, typeof(KbdLLHookStruct));
+                OnInput((int)(data.vkCode & 0xFF), msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN);
+            }
+        }
+        return CallNextHookEx(IntPtr.Zero, nCode, wParam, lParam);
+    }
+
+    static IntPtr MouseProc(int nCode, IntPtr wParam, IntPtr lParam)
+    {
+        if (nCode >= 0)
+        {
+            int msg = wParam.ToInt32();
+            if (msg == WM_MBUTTONDOWN || msg == WM_MBUTTONUP)
+            {
+                OnInput(0x04, msg == WM_MBUTTONDOWN);
+            }
+            else if (msg == WM_XBUTTONDOWN || msg == WM_XBUTTONUP)
+            {
+                MsLLHookStruct data = (MsLLHookStruct)Marshal.PtrToStructure(lParam, typeof(MsLLHookStruct));
+                int button = (int)((data.mouseData >> 16) & 0xFFFF);
+                int vk = button == 1 ? 0x05 : (button == 2 ? 0x06 : 0);
+                if (vk != 0) OnInput(vk, msg == WM_XBUTTONDOWN);
+            }
+        }
+        return CallNextHookEx(IntPtr.Zero, nCode, wParam, lParam);
+    }
+
+    static void RefreshMouseHook(IntPtr hMod)
+    {
+        // The mouse hook is only installed while a mouse-button hotkey is configured or a hotkey is being
+        // recorded, so high-polling-rate mice don't pay for it otherwise.
+        bool need;
+        lock (sync)
+        {
+            need = capturing;
+            if (enabled) { foreach (int vk in hkVk) { if (vk >= 0x04 && vk <= 0x06) need = true; } }
+        }
+        if (need && msHook == IntPtr.Zero) msHook = SetWindowsHookEx(WH_MOUSE_LL, msProc, hMod, 0);
+        else if (!need && msHook != IntPtr.Zero) { UnhookWindowsHookEx(msHook); msHook = IntPtr.Zero; }
+    }
+
+    static void RequestHookRefresh()
+    {
+        if (hookThreadId != 0) PostThreadMessage(hookThreadId, WM_APP_REFRESH, IntPtr.Zero, IntPtr.Zero);
+    }
+
+    static void HookThreadMain()
+    {
+        NativeMsg msg;
+        PeekMessage(out msg, IntPtr.Zero, 0x0400, 0x0400, 0); // force creation of this thread's message queue
+        hookThreadId = GetCurrentThreadId();
+        IntPtr hMod = GetModuleHandle("user32.dll");
+        kbHook = SetWindowsHookEx(WH_KEYBOARD_LL, kbProc, hMod, 0);
+        RefreshMouseHook(hMod);
+        hookReady.Set();
+        while (GetMessage(out msg, IntPtr.Zero, 0, 0) > 0)
+        {
+            if (msg.message == WM_APP_REFRESH) RefreshMouseHook(hMod);
+        }
+        if (msHook != IntPtr.Zero) { UnhookWindowsHookEx(msHook); msHook = IntPtr.Zero; }
+        if (kbHook != IntPtr.Zero) { UnhookWindowsHookEx(kbHook); kbHook = IntPtr.Zero; }
+        hookThreadId = 0;
+    }
+
+    static void SetMute(List<string> ids, bool mute)
+    {
+        if (ids == null || ids.Count == 0) return;
+        IAudioMMDeviceEnumerator en = null;
+        try
+        {
+            en = (IAudioMMDeviceEnumerator)Activator.CreateInstance(Type.GetTypeFromCLSID(CLSID_DeviceEnumerator));
+            foreach (string id in ids)
+            {
+                IAudioMMDevice dev = null;
+                object obj = null;
+                try
+                {
+                    if (en.GetDevice(id, out dev) != 0 || dev == null) continue;
+                    int state;
+                    if (dev.GetState(out state) != 0 || state != 1) continue; // 1 = DEVICE_STATE_ACTIVE
+                    Guid iid = IID_EndpointVolume;
+                    if (dev.Activate(ref iid, 23, IntPtr.Zero, out obj) != 0 || obj == null) continue;
+                    IAudioEndpointVolumeCtl vol = (IAudioEndpointVolumeCtl)obj;
+                    Guid ctx = Guid.Empty;
+                    vol.SetMute(mute, ref ctx);
+                }
+                catch { }
+                finally
+                {
+                    if (obj != null) Marshal.ReleaseComObject(obj);
+                    if (dev != null) Marshal.ReleaseComObject(dev);
+                }
+            }
+        }
+        catch { }
+        finally
+        {
+            if (en != null) Marshal.ReleaseComObject(en);
+        }
+    }
+
+    static void WorkerMain()
+    {
+        long nextReassert = 0;
+        long releaseAt = -1;
+        bool open = false;       // true while our managed inputs are unmuted
+        bool held = false;       // hotkey held, including the release-delay hold-over
+        bool forceApply = false;
+        bool hiRes = false;
+
+        while (true)
+        {
+            List<string> toMute = new List<string>();
+            List<string> toUnmute = new List<string>();
+            bool exit = false;
+            bool wantHiRes = false;
+            int waitMs = 1000;
+
+            lock (sync)
+            {
+                signal = false;
+                long now = clock.ElapsedMilliseconds;
+                if (shutdownRequested)
+                {
+                    toUnmute.AddRange(managed);
+                    managed.Clear();
+                    micOpen = false;
+                    engineActive = false;
+                    exit = true;
+                }
+                else
+                {
+                    if (configDirty)
+                    {
+                        configDirty = false;
+                        HashSet<string> want = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                        if (enabled) { foreach (string id in deviceIds) { if (!string.IsNullOrEmpty(id)) want.Add(id); } }
+                        foreach (string id in new List<string>(managed))
+                        {
+                            if (!want.Contains(id)) { toUnmute.Add(id); managed.Remove(id); } // hand back inputs we no longer manage
+                        }
+                        foreach (string id in want) managed.Add(id);
+                        forceApply = true;
+                        releaseAt = -1;
+                        held = talking;
+                    }
+
+                    if (managed.Count > 0)
+                    {
+                        if (talking) { held = true; releaseAt = -1; }
+                        else if (held)
+                        {
+                            if (mode == ModeToggle) { held = false; releaseAt = -1; }
+                            else
+                            {
+                                // Release delay: the "held" state lingers this long after the hotkey is let go.
+                                if (releaseAt < 0) releaseAt = now + delayMs;
+                                if (now >= releaseAt) { held = false; releaseAt = -1; }
+                                else { waitMs = (int)(releaseAt - now); wantHiRes = true; }
+                            }
+                        }
+
+                        bool wantOpen;
+                        if (mode == ModePushToMute) wantOpen = !held;
+                        else if (mode == ModeToggle) wantOpen = toggleOpen;
+                        else wantOpen = held;
+
+                        // Re-assert the state every 2 s (covers re-plugged mics or other apps toggling mute).
+                        if (wantOpen != open || forceApply || now >= nextReassert)
+                        {
+                            if (wantOpen) toUnmute.AddRange(managed); else toMute.AddRange(managed);
+                            open = wantOpen;
+                            forceApply = false;
+                            nextReassert = now + 2000;
+                        }
+                        waitMs = (int)Math.Max(1, Math.Min((long)waitMs, nextReassert - now));
+                    }
+                    else
+                    {
+                        open = false;
+                        held = false;
+                        releaseAt = -1;
+                    }
+                    micOpen = open;
+                    engineActive = managed.Count > 0;
+                }
+            }
+
+            // 1 ms timer resolution only while a release delay is counting down, for accurate short delays.
+            if (wantHiRes && !hiRes) { timeBeginPeriod(1); hiRes = true; }
+            else if (!wantHiRes && hiRes) { timeEndPeriod(1); hiRes = false; }
+
+            SetMute(toUnmute, false);
+            SetMute(toMute, true);
+
+            if (exit)
+            {
+                if (hiRes) timeEndPeriod(1);
+                break;
+            }
+
+            lock (sync)
+            {
+                if (!signal && !shutdownRequested) Monitor.Wait(sync, waitMs);
+            }
+        }
+    }
+
+    static bool SameStrings(string[] a, string[] b)
+    {
+        if (a.Length != b.Length) return false;
+        for (int i = 0; i < a.Length; i++) { if (!string.Equals(a[i], b[i], StringComparison.OrdinalIgnoreCase)) return false; }
+        return true;
+    }
+
+    static bool SameInts(int[] a, int[] b)
+    {
+        if (a.Length != b.Length) return false;
+        for (int i = 0; i < a.Length; i++) { if (a[i] != b[i]) return false; }
+        return true;
+    }
+
+    public static void Start()
+    {
+        lock (sync)
+        {
+            if (started) return;
+            started = true;
+            shutdownRequested = false;
+        }
+        hookReady.Reset();
+        workerThread = new Thread(WorkerMain);
+        workerThread.IsBackground = true;
+        workerThread.Name = "PTT worker";
+        workerThread.SetApartmentState(ApartmentState.MTA);
+        workerThread.Start();
+
+        hookThread = new Thread(HookThreadMain);
+        hookThread.IsBackground = true;
+        hookThread.Name = "PTT hook";
+        hookThread.Start();
+        hookReady.WaitOne(3000);
+    }
+
+    public static void Shutdown()
+    {
+        lock (sync)
+        {
+            if (!started) return;
+            started = false;
+            shutdownRequested = true;
+            enabled = false;
+            signal = true;
+            Monitor.PulseAll(sync);
+        }
+        if (workerThread != null) workerThread.Join(3000);
+        if (hookThreadId != 0) PostThreadMessage(hookThreadId, WM_QUIT, IntPtr.Zero, IntPtr.Zero);
+        if (hookThread != null) hookThread.Join(2000);
+    }
+
+    // enable=false (or no inputs / no hotkeys) releases every managed input (unmutes it).
+    // hotkeyMode: 0 = push-to-talk, 1 = push-to-mute, 2 = toggle (Toggle starts MUTED whenever it is (re)entered).
+    public static void Configure(bool enable, string[] ids, int[] vks, int[] mods, int delay, int hotkeyMode)
+    {
+        if (ids == null) ids = new string[0];
+        if (vks == null) vks = new int[0];
+        int[] m = new int[vks.Length];
+        for (int i = 0; i < vks.Length; i++) m[i] = (mods != null && i < mods.Length) ? mods[i] : 0;
+        if (delay < 0) delay = 0;
+        if (delay > 1000) delay = 1000;
+        if (hotkeyMode < 0 || hotkeyMode > 2) hotkeyMode = ModePushToTalk;
+
+        lock (sync)
+        {
+            if (enable == enabled && delay == delayMs && hotkeyMode == mode && SameStrings(ids, deviceIds) && SameInts(vks, hkVk) && SameInts(m, hkMods)) return;
+
+            if (!enabled || hotkeyMode != mode) toggleOpen = false;
+            mode = hotkeyMode;
+            enabled = enable;
+            delayMs = delay;
+            deviceIds = (string[])ids.Clone();
+            hkVk = (int[])vks.Clone();
+            hkMods = m;
+            hkLatched = new bool[hkVk.Length];
+            if (enabled)
+            {
+                // Keep talking through a profile switch if a (new) hotkey is already held.
+                int cur = CurrentModsLocked();
+                for (int i = 0; i < hkVk.Length; i++)
+                {
+                    int vk = hkVk[i];
+                    if (vk > 0 && vk < 256 && keyDown[vk] && (cur & hkMods[i]) == hkMods[i]) hkLatched[i] = true;
+                }
+            }
+            configDirty = true;
+            signal = true;
+            UpdateTalkingLocked();
+            Monitor.PulseAll(sync);
+        }
+        RequestHookRefresh();
+    }
+
+    // Unmutes the given inputs right away (used at startup in case a previous run was killed while muted).
+    public static void ReleaseDevices(string[] ids)
+    {
+        if (ids == null || ids.Length == 0) return;
+        SetMute(new List<string>(ids), false);
+    }
+
+    public static void BeginCapture()
+    {
+        lock (sync) { capturing = true; captureReady = false; captureLastMod = 0; }
+        RequestHookRefresh();
+    }
+
+    public static void CancelCapture()
+    {
+        lock (sync) { capturing = false; captureReady = false; captureLastMod = 0; }
+        RequestHookRefresh();
+    }
+
+    public static bool TryGetCapture(out int vk, out int mods)
+    {
+        lock (sync)
+        {
+            vk = captureVk;
+            mods = captureMods;
+            if (captureReady) { captureReady = false; return true; }
+            return false;
+        }
+    }
+
+    public static string GetKeyName(int vk)
+    {
+        uint scan = MapVirtualKey((uint)vk, 0);
+        if (scan == 0) return null;
+        int lp = (int)(scan << 16);
+        switch (vk)
+        {
+            case 0x21: case 0x22: case 0x23: case 0x24: case 0x25: case 0x26: case 0x27: case 0x28:
+            case 0x2D: case 0x2E: case 0x6F: case 0x90: case 0xA3: case 0xA5: case 0x5B: case 0x5C: case 0x5D:
+                lp |= 1 << 24; // extended key
+                break;
+        }
+        StringBuilder sb = new StringBuilder(64);
+        int n = GetKeyNameText(lp, sb, sb.Capacity);
+        return n > 0 ? sb.ToString() : null;
+    }
+}
+
+public static class AudioSwitcher
+{
+    static readonly Guid FriendlyNameFmt = new Guid("A45C254E-DF1C-4EFD-8020-67D146A850E0");
+
+    [DllImport("ole32.dll")]
+    static extern int PropVariantClear(ref AudioPropVariant pv);
+
+    static IAudioMMDeviceEnumerator CreateEnumerator()
+    {
+        Type t = Type.GetTypeFromCLSID(new Guid("BCDE0395-E52F-467C-8E3D-C4579291692E"));
+        return (IAudioMMDeviceEnumerator)Activator.CreateInstance(t);
+    }
+
+    static string GetFriendlyName(IAudioMMDevice dev)
+    {
+        IAudioPropertyStore store = null;
+        try
+        {
+            if (dev.OpenPropertyStore(0, out store) != 0 || store == null) return null;
+            AudioPropertyKey key = new AudioPropertyKey();
+            key.fmtid = FriendlyNameFmt;
+            key.pid = 14;
+            AudioPropVariant pv;
+            if (store.GetValue(ref key, out pv) != 0) return null;
+            string name = null;
+            if (pv.vt == 31 && pv.pointerValue != IntPtr.Zero) name = Marshal.PtrToStringUni(pv.pointerValue);
+            PropVariantClear(ref pv);
+            return name;
+        }
+        finally
+        {
+            if (store != null) Marshal.ReleaseComObject(store);
+        }
+    }
+
+    // capture = false -> playback (output) devices; capture = true -> recording (input) devices. Active devices only.
+    public static List<AudioEndpoint> GetEndpoints(bool capture)
+    {
+        List<AudioEndpoint> list = new List<AudioEndpoint>();
+        IAudioMMDeviceEnumerator en = null;
+        IAudioMMDeviceCollection col = null;
+        try
+        {
+            en = CreateEnumerator();
+            if (en.EnumAudioEndpoints(capture ? 1 : 0, 1, out col) != 0 || col == null) return list;
+            int count;
+            col.GetCount(out count);
+            for (int i = 0; i < count; i++)
+            {
+                IAudioMMDevice dev = null;
+                try
+                {
+                    if (col.Item(i, out dev) != 0 || dev == null) continue;
+                    string id;
+                    if (dev.GetId(out id) != 0) continue;
+                    string name = GetFriendlyName(dev);
+                    AudioEndpoint ep = new AudioEndpoint();
+                    ep.Id = id;
+                    ep.Name = string.IsNullOrEmpty(name) ? id : name;
+                    list.Add(ep);
+                }
+                finally
+                {
+                    if (dev != null) Marshal.ReleaseComObject(dev);
+                }
+            }
+        }
+        finally
+        {
+            if (col != null) Marshal.ReleaseComObject(col);
+            if (en != null) Marshal.ReleaseComObject(en);
+        }
+        return list;
+    }
+
+    // Roles: 0 = Console (default device), 1 = Multimedia, 2 = Communications
+    public static bool SetDefault(string deviceId, bool includeCommunications)
+    {
+        if (string.IsNullOrEmpty(deviceId)) return false;
+        IAudioPolicyConfig policy = null;
+        try
+        {
+            Type t = Type.GetTypeFromCLSID(new Guid("870AF99C-171D-4F9E-AF0D-E63DF40C2BC9"));
+            policy = (IAudioPolicyConfig)Activator.CreateInstance(t);
+            int[] roles = includeCommunications ? new int[] { 0, 1, 2 } : new int[] { 0, 1 };
+            bool ok = true;
+            foreach (int role in roles)
+            {
+                if (policy.SetDefaultEndpoint(deviceId, role) < 0) ok = false;
+            }
+            return ok;
+        }
+        finally
+        {
+            if (policy != null) Marshal.ReleaseComObject(policy);
+        }
+    }
+}
+'@
+
+# Form used while recording a push-to-talk hotkey: it swallows keystrokes so pressing Space/Enter/Alt etc.
+# doesn't click a button or open the window menu. (The global hook records the key independently.)
+Add-Type -ReferencedAssemblies System.Windows.Forms, System.Drawing -Language CSharp -IgnoreWarnings -TypeDefinition @'
+using System;
+using System.Windows.Forms;
+
+public class PttCaptureForm : Form
+{
+    protected override bool ProcessCmdKey(ref Message msg, Keys keyData) { return true; }
+    protected override bool ProcessDialogKey(Keys keyData) { return true; }
+    protected override void WndProc(ref Message m)
+    {
+        // Ignore SC_KEYMENU (Alt / F10 activating the window menu)
+        if (m.Msg == 0x0112 && (m.WParam.ToInt64() & 0xFFF0) == 0xF100) return;
+        base.WndProc(ref m);
+    }
+}
+'@
+
 # ---------- Paths & Logging ----------
-$baseDir = if ($PSCommandPath) { Split-Path $PSCommandPath } else { $script:AppDir }
+$baseDir = if ($script:SourceScriptPath) { Split-Path -Parent $script:SourceScriptPath } else { $script:AppDir }
 $script:BaseIconPng = Join-Path $baseDir 'sc.png'
 $script:BaseIconIco = Join-Path $baseDir 'sc.ico'
 $script:AppIconPng  = Join-Path $script:AppDir 'sc.png'
@@ -78,37 +906,79 @@ $script:AppIconIco  = Join-Path $script:AppDir 'sc.ico'
 
 $script:EmbeddedIconBase64 = 'iVBORw0KGgoAAAANSUhEUgAAACAAAAAgCAYAAABzenr0AAAHBUlEQVR4nJWX229cVxXGf2vvc87MeMZ2xrd46iaeJiGOnaRAmlI16kWqKiEVUdonJCSe+Wt4hxegQHmq4AEhikBVJSi90UZN06TESdzEl4nHju3x3DznshcPx5NMHONJtjSjozWz1/7Ot791ExFRDliKAXEPWABEAblv0u7zPSOgBqF378PLO/DXfZao3AOB9trTw1X22XSQv34MPM5SVUQeD0FfBkyXXk2vw1iDqoIY7tGtitME3/dwcYJqch9UHzymHwAxgrUWFTDW4BCcCi5RnApqPJyxBLk8YjwSdVjfA9nF2Gf1ZcCh6bfAeGmS4zOzOISJiUlWV6v4gU+j2eT57z3Llctf8MmH/6az00INWGNw8cEiPBijgNr0g1NK5WmOHCtzZ3WVsakpBsdGee3NN3n2wgW2Wk2GJ8Y5cvwYSRiBgZj+8joAgCBi8D0fwWDzOa5duYITw2S5TGWtylS5TJDNMVEq8cTRaU7NnmZtfR2by2CshyYpfwfpwFPphlCKxyDpqyOIE0xksUaImm3OvfQqxfFJFleqXPz0M0ZHJvjrH//MdPkoY4fH8X2PsbESG5U1MhIQWJ8djVFNgYi4NFL0PjOCEe0FICKImi4HGM8jFuG5F1/Ay+e5u1mj2WgwfmiE4aFDtFtt6o1tNrY2UVHOzJ4iajZ5/+//YCDwaYZt2E1Gwh4AAma/LNClLQFCVc5duMBUuczS0jIkCYHxuHTxIut37lBdWeHm1a8p5HIcefJJbt1e5KmZGZ576UWaYQfpEwoPJCLdZaAbP5o4yt95hnPnz3P16hU867FWWWUgm6V8pMzcqVN0wpDrN27w1eVLqDVMH3+KOImZmTnFB//6J0tXLiHWouoejQEVQARFyQwVOHn6NNWNLYzxuDl/g+mjR/nR629w+eLHVFYrrNxZ4frXX/LyK6+QqPLNwjcYP2Bxtcq3Tp/By+cRwHoe1lr26tFArwh39WcErDA4MopiqNebbG83IHZYY3nrN7+mWlniyIljTB2bZnHhGu/+7V3K5TKNeovNzRrNdodcfpBicQTnkjR7dv3vBfDA4SJgDYhQLI6w0+6wvnaXu2ubFMcmmP/vPBvra5ROzvHaGz/k+6//gJGnTlDfrjF/7TrZXJ6N9U1qW3XCMKJQGNyl1uFc8hACr6e2dUWR/kcVG3hEUUy70aI4PMzkxDi+X+L5l1/gxz/9CeOlEocDn5//8hf84VdvsXTzFs4J9Vab7do2qJDJ5VJGEdQ9zICX7J7XvQaNEsRYsJbYORrtNqFGRK0GuYal1djm6/mr2IE8PytNo6q88/Y7fP7RJwSBT5DNUqvXyBSGaXdCnJf6chhIEsQpomnZVsBjLwWAOgVPaDab2EJMLp+judVmbb1KqfQEK19e5k+/f5sTJ+eIw4i//PZ3UBhgZm6GpeUl1AYUBgu0Ox1arVbPDfd0MPtqQHvYUGF7q4YjwfoeheFhaptbCHD6u+cgivjw/ff54L33sAMFZs6cpdXeYafVpjgyihohjDvUarXUr+vppB6QnRFF07oPZrcAeYhvUc9n4uQsuYE8ja0arrPDxp1Vjp2YYWJklJGxcZLYUavXqawsc2vxGyanpsgUCnjZDGEYsnT5MwhDSBy4ZBdIWl1VwMMYcA4UjEhafp2iiaI42tvbFIeLRJkMJpvD2oBbCwvcra4yMjZGHDtqG1s4lCeOTJMrDOL5lmw2y8LyItqJQBVxDnGKFSHpRpwxD/YDhpR6B5AoRpTmapVWfojZuTNs1mrUsw2Ko6PcXauiRkkkIVccZGLyScSkB2cCj4X5azSr6ynliSIOTI8K7kXBXkuqAU0Th1N0J6KycIt84RCzZ79Nvd2k1a5TPl7G9w0uTkjUEDvDwMAgHsLFjz+icuMmGnfApW/f9d0jt10A+xhB0xLqYqxnSaKIq5e+oNZscmL2FDevzzNxeAx1EZnMAIilUllj7vTTfPqfz1mdnwdN8BBil6Bpc7/njC7riUN2G8+YhIQEJwmQoEmEKeQ4/9LzHDtZZqdxl+tffU5OHHnfY/HGAq2tbc6enGE4sDSqywwEytz5p5l95mkST0ATRBJUUt8xSdobKODc/ylG97A6LAJJQnV5mdHBIUYGh2jW6/gqTI6OM5QdYL1SIQlDRg4N48IOh0eLlI8eRVB6u/69nZFo37lAsNkCE6USYRQRx3Gaoq0lyGQIOx3yhSEODQ9z+/ZtRsfGaDQa7OzsEAQBWxsbRM1N5IDesD+AIIfbpSsIAsIwxHoezjkkNeP7Ps45jDHEcZSmchTnHC5qcdCs0heAYNP+wLm0u5E0VYsRVEF2mxjVVOndkfF++Y15WHqPDOBBMA87EtCeCWnfbfGBXh9jON0Pp3YLx6O7eVwA2peggyefftv/B05/UBJGARpNAAAAAElFTkSuQmCC'
 
-if (-not (Test-Path $script:AppDir)) {
+if (-not (Test-Path -LiteralPath $script:AppDir)) {
     New-Item -ItemType Directory -Path $script:AppDir -Force | Out-Null
 }
 
-function Write-Log([string]$Message) {
+# Log levels: Disabled = nothing is written, Info = what the app did, Debug = Info plus detailed diagnostics
+$script:LogLevels    = @('Disabled', 'Info', 'Debug')
+$script:LogRank      = @{ Disabled = 0; Info = 1; Debug = 2 }
+$script:LogLevelRank = 1
+$script:LogOnce      = @{}
+
+function Set-LogLevel([string]$Level) {
+    if ($script:LogRank.ContainsKey($Level)) { $script:LogLevelRank = [int]$script:LogRank[$Level] }
+}
+
+function Write-Log([string]$Message, [string]$Level = 'Info') {
     try {
-        if ((Test-Path $script:LogPath) -and (Get-Item $script:LogPath).Length -gt 1MB) {
-            Remove-Item $script:LogPath -Force
+        $want = [int]$script:LogRank[$Level]
+        if ($script:LogLevelRank -lt 1 -or $want -gt $script:LogLevelRank) { return }
+        if ((Test-Path -LiteralPath $script:LogPath) -and (Get-Item -LiteralPath $script:LogPath).Length -gt 1MB) {
+            Remove-Item -LiteralPath $script:LogPath -Force
         }
-        Add-Content -Path $script:LogPath -Value ("{0}  {1}" -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'), $Message)
+        $tag = if ($want -ge 2) { 'DEBUG' } else { 'INFO ' }
+        Add-Content -LiteralPath $script:LogPath -Value ("{0}  [{1}]  {2}" -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'), $tag, $Message)
     } catch { }
 }
 
-Write-Log 'Dynamic Controller Profile Monitor Initializing...'
+# Debug message that is written only once per key (keeps repeating poll-loop failures out of the log)
+function Write-LogOnce([string]$Key, [string]$Message) {
+    if ($script:LogOnce.ContainsKey($Key)) { return }
+    $script:LogOnce[$Key] = $true
+    Write-Log $Message 'Debug'
+}
+
+Write-Log "Dynamic Controller Profile Monitor v$($script:AppVersion) Initializing... (Source: '$($script:SourceScriptPath)')"
 
 # ---------- Launch at Startup ----------
 function Test-Startup {
-    return [bool](Get-ScheduledTask -TaskName $script:TaskName -ErrorAction SilentlyContinue)
+    $task = Get-ScheduledTask -TaskName $script:TaskName -ErrorAction SilentlyContinue
+    return ($null -ne $task) -and (Test-Path -LiteralPath $script:LocalPs1)
 }
 
 function Set-Startup([bool]$Enable) {
     if ($Enable) {
-        if (-not (Test-Path $script:AppDir)) {
+        if (-not (Test-Path -LiteralPath $script:AppDir)) {
             New-Item -ItemType Directory -Path $script:AppDir -Force | Out-Null
         }
 
-        if ($PSCommandPath -and (Test-Path $PSCommandPath) -and ($PSCommandPath -ne $script:LocalPs1)) {
-            Copy-Item -Path $PSCommandPath -Destination $script:LocalPs1 -Force
+        if ($script:SourceScriptPath -and (Test-Path -LiteralPath $script:SourceScriptPath)) {
+            if ($script:SourceScriptPath -ine $script:LocalPs1) {
+                Copy-Item -LiteralPath $script:SourceScriptPath -Destination $script:LocalPs1 -Force
+            }
+        } elseif ($script:CapturedScriptBody) {
+            Set-Content -LiteralPath $script:LocalPs1 -Value $script:CapturedScriptBody -Encoding UTF8
+        } elseif (-not (Test-Path -LiteralPath $script:LocalPs1)) {
+            $dlg = New-Object System.Windows.Forms.OpenFileDialog
+            $dlg.Filter = 'PowerShell Scripts (*.ps1)|*.ps1'
+            $dlg.Title = 'Locate ControllerProfileMonitor.ps1 to Copy for Startup'
+            if ($dlg.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
+                Copy-Item -LiteralPath $dlg.FileName -Destination $script:LocalPs1 -Force
+                $script:SourceScriptPath = $dlg.FileName
+            }
+            $dlg.Dispose()
         }
 
-        $user = "$env:USERDOMAIN\$env:USERNAME"
+        if (-not (Test-Path -LiteralPath $script:LocalPs1)) {
+            throw "Could not copy script to '$($script:LocalPs1)' because no source file was selected or resolved."
+        }
+
+        $user = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name
+        if ([string]::IsNullOrWhiteSpace($user)) {
+            $user = if ($env:USERDOMAIN) { "$env:USERDOMAIN\$env:USERNAME" } else { $env:USERNAME }
+        }
+
         $action = New-ScheduledTaskAction -Execute (Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe') `
             -Argument ('-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "{0}"' -f $script:LocalPs1)
         $trigger = New-ScheduledTaskTrigger -AtLogOn -User $user
@@ -120,33 +990,462 @@ function Set-Startup([bool]$Enable) {
             -MultipleInstances IgnoreNew
 
         Register-ScheduledTask -TaskName $script:TaskName -Action $action -Trigger $trigger `
-            -Principal $principal -Settings $settings -Force | Out-Null
-        Write-Log 'Launch at Startup enabled.'
+            -Principal $principal -Settings $settings -Force -ErrorAction Stop | Out-Null
+        Write-Log "Launch at Startup enabled for '$user' -> '$($script:LocalPs1)'."
     } else {
         Unregister-ScheduledTask -TaskName $script:TaskName -Confirm:$false -ErrorAction SilentlyContinue
         Write-Log 'Launch at Startup disabled.'
     }
 }
 
+# ---------- Install copy, Desktop shortcut, first run & updates ----------
+$script:Utf8Bom = New-Object System.Text.UTF8Encoding($true)
+
+function Get-ScriptVersionFromText([string]$Text) {
+    if ($Text -and $Text -match '(?m)^\s*\$script:AppVersion\s*=\s*''([0-9]+(?:\.[0-9]+){1,3})''') {
+        try { return [version]$Matches[1] } catch { }
+    }
+    return $null
+}
+
+function Get-ScriptVersionFromFile([string]$Path) {
+    if (-not $Path -or -not (Test-Path -LiteralPath $Path)) { return $null }
+    try { return Get-ScriptVersionFromText ([System.IO.File]::ReadAllText($Path, [System.Text.Encoding]::UTF8)) } catch { return $null }
+}
+
+# Makes sure %LOCALAPPDATA%\SCMonitor\ControllerProfileMonitor.ps1 exists (the copy used by the shortcut, startup task and updates).
+function Ensure-LocalCopy {
+    if (-not (Test-Path -LiteralPath $script:AppDir)) {
+        New-Item -ItemType Directory -Path $script:AppDir -Force | Out-Null
+    }
+    try {
+        if ($script:SourceScriptPath -and (Test-Path -LiteralPath $script:SourceScriptPath)) {
+            if ($script:SourceScriptPath -ine $script:LocalPs1) {
+                Copy-Item -LiteralPath $script:SourceScriptPath -Destination $script:LocalPs1 -Force
+                Write-Log "Saved a copy of the script to '$($script:LocalPs1)'."
+            }
+        } elseif ($script:CapturedScriptBody) {
+            [System.IO.File]::WriteAllText($script:LocalPs1, $script:CapturedScriptBody, $script:Utf8Bom)
+            Write-Log "Saved a copy of the script to '$($script:LocalPs1)'."
+        } elseif (-not (Test-Path -LiteralPath $script:LocalPs1)) {
+            [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+            $text = (Invoke-WebRequest -Uri "$($script:RepoScriptUrl)?t=$([DateTime]::UtcNow.Ticks)" -UseBasicParsing -TimeoutSec 20).Content
+            [System.IO.File]::WriteAllText($script:LocalPs1, $text, $script:Utf8Bom)
+            Write-Log "Downloaded the script to '$($script:LocalPs1)'."
+        }
+    } catch {
+        Write-Log "Could not save the local copy: $($_.Exception.Message)"
+    }
+    return (Test-Path -LiteralPath $script:LocalPs1)
+}
+
+# Keeps the installed copy current when a same-or-newer version is launched from somewhere else (e.g. Downloads).
+function Sync-LocalCopy {
+    if (-not $script:SourceScriptPath -or $script:SourceScriptPath -ieq $script:LocalPs1) { return }
+    if (-not (Test-Path -LiteralPath $script:LocalPs1)) { return }   # first run handles a missing copy
+    $installed = Get-ScriptVersionFromFile $script:LocalPs1
+    if (-not $installed -or [version]$script:AppVersion -ge $installed) {
+        try {
+            Copy-Item -LiteralPath $script:SourceScriptPath -Destination $script:LocalPs1 -Force
+            Write-Log "Refreshed installed copy with v$($script:AppVersion) from '$($script:SourceScriptPath)'."
+        } catch {
+            Write-Log "Could not refresh installed copy: $($_.Exception.Message)"
+        }
+    }
+}
+
+function Ensure-AppIcon {
+    if (Test-Path -LiteralPath $script:AppIconIco) { return }
+    try {
+        if (Test-Path -LiteralPath $script:BaseIconIco) {
+            Copy-Item -LiteralPath $script:BaseIconIco -Destination $script:AppIconIco -Force
+            return
+        }
+    } catch { }
+    try {
+        [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+        Invoke-WebRequest -Uri $script:IconRepoUrl -OutFile $script:AppIconIco -UseBasicParsing -TimeoutSec 20
+        return
+    } catch { }
+    try {
+        # Last resort: save the tray icon that is already loaded
+        $fs = [System.IO.File]::Create($script:AppIconIco)
+        try { $script:Tray.Icon.Save($fs) } finally { $fs.Dispose() }
+    } catch { }
+}
+
+function New-AppShortcut([string]$Path) {
+    $shell = New-Object -ComObject WScript.Shell
+    try {
+        $lnk = $shell.CreateShortcut($Path)
+        $lnk.TargetPath = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+        $lnk.Arguments = ('-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "{0}"' -f $script:LocalPs1)
+        $lnk.WorkingDirectory = $script:AppDir
+        $lnk.WindowStyle = 7
+        $lnk.Description = "$($script:AppName) v$($script:AppVersion)"
+        if (Test-Path -LiteralPath $script:AppIconIco) { $lnk.IconLocation = "$($script:AppIconIco),0" }
+        $lnk.Save()
+    } finally {
+        [void][System.Runtime.InteropServices.Marshal]::ReleaseComObject($shell)
+    }
+}
+
+function Set-DesktopShortcut {
+    try {
+        Ensure-AppIcon
+        New-AppShortcut -Path $script:DesktopLnk
+        Write-Log "Desktop shortcut created: '$($script:DesktopLnk)'."
+        return $true
+    } catch {
+        Write-Log "Desktop shortcut failed: $($_.Exception.Message)"
+        return $false
+    }
+}
+
+# First-run window: three options confirmed with Continue (same as cs2tility)
+function Show-FirstRunDialog {
+    $d = New-Object System.Windows.Forms.Form
+    $d.Text = "$($script:AppName) - Welcome"
+    $d.FormBorderStyle = 'FixedDialog'
+    $d.ControlBox = $false
+    $d.MinimizeBox = $false
+    $d.MaximizeBox = $false
+    $d.StartPosition = 'CenterScreen'
+    $d.TopMost = $true
+    $d.ClientSize = New-Object System.Drawing.Size(420, 298)
+    try { $d.Icon = $script:Tray.Icon } catch { }
+
+    $lbl = New-Object System.Windows.Forms.Label
+    $lbl.Text = "Welcome to $($script:AppName).  A tray app that switches your controllers, companion apps, audio devices and mic hotkeys per game profile.  Thank you for downloading! You can access the app any time via your systray.`n`nIt was saved to $($script:AppDir) and a shortcut was added to your Desktop.`n`nChoose your first-run settings (you can change them later in Settings):"
+    $lbl.AutoSize = $false
+    $lbl.Size = New-Object System.Drawing.Size(392, 132)
+    $lbl.Location = New-Object System.Drawing.Point(14, 12)
+
+    $c1 = New-Object System.Windows.Forms.CheckBox
+    $c1.Text = 'Launch at Startup'
+    $c1.AutoSize = $true
+    $c1.Checked = $true
+    $c1.Location = New-Object System.Drawing.Point(20, 152)
+
+    $c2 = New-Object System.Windows.Forms.CheckBox
+    $c2.Text = 'Check for updates at startup'
+    $c2.AutoSize = $true
+    $c2.Checked = $true
+    $c2.Location = New-Object System.Drawing.Point(20, 182)
+
+    $c3 = New-Object System.Windows.Forms.CheckBox
+    $c3.Text = 'Install updates automatically'
+    $c3.AutoSize = $true
+    $c3.Checked = $false
+    $c3.Location = New-Object System.Drawing.Point(44, 212)
+
+    $c2.Add_CheckedChanged({
+        $c3.Enabled = $c2.Checked
+        if (-not $c2.Checked) { $c3.Checked = $false }
+    })
+
+    $btn = New-Object System.Windows.Forms.Button
+    $btn.Text = 'Continue'
+    $btn.Size = New-Object System.Drawing.Size(110, 30)
+    $btn.Location = New-Object System.Drawing.Point(296, 252)
+    $btn.DialogResult = [System.Windows.Forms.DialogResult]::OK
+    $d.AcceptButton = $btn
+
+    $d.Controls.AddRange(@($lbl, $c1, $c2, $c3, $btn))
+    [void]$d.ShowDialog()
+    $result = [pscustomobject]@{ Startup = $c1.Checked; CheckUpdates = $c2.Checked; AutoUpdate = ($c2.Checked -and $c3.Checked) }
+    $d.Dispose()
+    return $result
+}
+
+# First run: save a local copy, add the Desktop shortcut and show the Welcome window (asked only once)
+function Invoke-FirstRun {
+    if ([bool]$script:AppSettings.FirstRunDone) { return }
+    Write-Log 'First run: setting up the local copy and the Desktop shortcut.'
+    $ok = $false
+    try { $ok = [bool](Ensure-LocalCopy) } catch { Write-Log "First run: could not save a local copy: $($_.Exception.Message)" }
+    if (-not $ok) { return }   # e.g. offline when started via irm | iex: try again next start
+
+    try {
+        if (-not (Test-Path -LiteralPath $script:DesktopLnk)) { [void](Set-DesktopShortcut) }
+    } catch { Write-Log "First run: Desktop shortcut failed: $($_.Exception.Message)" }
+
+    $choice = Show-FirstRunDialog
+    if ($choice.Startup -and -not (Test-Startup)) {
+        try { Set-Startup $true }
+        catch {
+            Write-Log "First run: Launch at Startup failed: $($_.Exception.Message)"
+            [void][System.Windows.Forms.MessageBox]::Show("Could not enable Launch at Startup:`n$($_.Exception.Message)", $script:AppName)
+        }
+    } elseif (-not $choice.Startup) {
+        Write-Log 'First run: Launch at Startup declined.'
+    }
+    $script:AppSettings.AutoCheckUpdates = [bool]$choice.CheckUpdates
+    $script:AppSettings.AutoUpdate = ([bool]$choice.CheckUpdates -and [bool]$choice.AutoUpdate)
+    Write-Log "First run: launch at startup=$($choice.Startup), check for updates at startup=$($script:AppSettings.AutoCheckUpdates), auto-update=$($script:AppSettings.AutoUpdate)."
+    $script:AppSettings.FirstRunDone = $true
+    Save-Config
+}
+
+function Restart-App([string]$ScriptPath) {
+    # Same clean-up as Exit, then start the new copy once the single-instance mutex is released
+    if (-not $ScriptPath) { $ScriptPath = if (Test-Path -LiteralPath $script:LocalPs1) { $script:LocalPs1 } else { $script:SourceScriptPath } }
+    Write-Log "Restarting from '$ScriptPath'..."
+    $script:Exiting = $true
+    try { $script:Timer.Stop() } catch { }
+    try { $script:BgTimer.Stop() } catch { }
+    try { if ($script:UI) { $script:UI.LogTimer.Stop(); $script:UI.Form.Close() } } catch { }
+    try { if ($script:UpdateTimer) { $script:UpdateTimer.Stop() } } catch { }
+    try { if ($script:MicStateTimer) { $script:MicStateTimer.Stop() } } catch { }
+    Save-Config
+    Apply-ProfileState -TargetProfileName ''
+    try { [PushToTalk]::Shutdown() } catch { }
+    try { $script:Mutex.ReleaseMutex() } catch { }
+    try { $script:Mutex.Dispose() } catch { }
+    $script:Mutex = $null
+    $psExe = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+    Start-Process -FilePath $psExe -WindowStyle Hidden -ArgumentList ('-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "{0}"' -f $ScriptPath)
+    $script:Tray.Visible = $false
+    $script:Tray.Dispose()
+    [System.Windows.Forms.Application]::Exit()
+}
+
+# $Silent = $true: the automatic startup check (only speaks up when an update is available; errors go to the log).
+function Check-ForUpdate([bool]$Silent = $false) {
+    $tmp = Join-Path $script:AppDir 'ControllerProfileMonitor.update.tmp'
+    try {
+        if (-not (Test-Path -LiteralPath $script:AppDir)) { New-Item -ItemType Directory -Path $script:AppDir -Force | Out-Null }
+        try { [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12 } catch { }
+
+        # Query string defeats GitHub's short-lived raw-file cache
+        $url = '{0}?nocache={1}' -f $script:RepoScriptUrl, [DateTime]::UtcNow.Ticks
+        Write-Log ("Update check started ({0}): {1}" -f $(if ($Silent) { 'startup' } else { 'manual' }), $script:RepoScriptUrl)
+        Invoke-WebRequest -Uri $url -OutFile $tmp -UseBasicParsing -TimeoutSec 20 -Headers @{ 'Cache-Control' = 'no-cache'; 'Pragma' = 'no-cache' } -ErrorAction Stop
+
+        $text = [System.IO.File]::ReadAllText($tmp, [System.Text.Encoding]::UTF8)
+        $remoteVer = Get-ScriptVersionFromText $text
+        if (-not $remoteVer) { throw 'The published script has no version number.' }
+        $localVer = [version]$script:AppVersion
+        Write-Log "Update check: installed v$localVer, published v$remoteVer."
+
+        if ($remoteVer -le $localVer) {
+            Write-Log "Update check: up to date (v$localVer)."
+            if (-not $Silent) {
+                [void][System.Windows.Forms.MessageBox]::Show("You're up to date.`n`nInstalled version: $localVer`nLatest published version: $remoteVer`n`n(Checked: $($script:RepoScriptUrl))", $script:AppName)
+            }
+            return
+        }
+
+        # Never replace the running script with something that does not parse
+        $tokens = $null
+        $errs = $null
+        [void][System.Management.Automation.Language.Parser]::ParseInput($text, [ref]$tokens, [ref]$errs)
+        if ($errs -and $errs.Count -gt 0) { throw 'The downloaded script failed a syntax check, so the update was skipped.' }
+
+        # Auto-update (startup check only): install without asking, but never while a profile is active
+        $auto = $Silent -and [bool]$script:AppSettings.AutoCheckUpdates -and [bool]$script:AppSettings.AutoUpdate
+        if ($auto) {
+            if ($script:ActiveProfileName) {
+                Write-Log "Auto-update to v$remoteVer postponed: profile '$($script:ActiveProfileName)' is active. It will be retried at the next start."
+                return
+            }
+            Write-Log "Auto-update: installing v$remoteVer."
+        } else {
+            $ans = [System.Windows.Forms.MessageBox]::Show(
+                "A new version is available.`n`nInstalled: $localVer`nLatest: $remoteVer`n`nDownload it and restart now?",
+                "$($script:AppName) - Update",
+                [System.Windows.Forms.MessageBoxButtons]::YesNo,
+                [System.Windows.Forms.MessageBoxIcon]::Question)
+            if ($ans -ne [System.Windows.Forms.DialogResult]::Yes) { Write-Log "Update to v$remoteVer declined."; return }
+        }
+
+        # Replace the script that is running (or the AppData copy when started via irm | iex)
+        $primary = if ($script:SourceScriptPath -and (Test-Path -LiteralPath $script:SourceScriptPath)) { $script:SourceScriptPath } else { $script:LocalPs1 }
+        [System.IO.File]::WriteAllText($primary, $text, $script:Utf8Bom)
+        # Keep the startup / shortcut copy in step as well
+        if (($primary -ine $script:LocalPs1) -and (Test-Path -LiteralPath $script:LocalPs1)) {
+            try { [System.IO.File]::WriteAllText($script:LocalPs1, $text, $script:Utf8Bom) }
+            catch { Write-Log "Could not update startup copy: $($_.Exception.Message)" }
+        }
+        Write-Log "Updated v$localVer -> v$remoteVer ($primary). Restarting."
+        Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue
+        Restart-App $primary
+    } catch {
+        Write-Log "Update check failed: $($_.Exception.Message)"
+        if (-not $Silent) {
+            [void][System.Windows.Forms.MessageBox]::Show("Update check failed:`n$($_.Exception.Message)", $script:AppName)
+        }
+    } finally {
+        Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue
+    }
+}
+
 # ---------- Configuration Management ----------
-# Schema:
-# $script:Profiles = @(
-#   [pscustomobject]@{
-#     Name          = 'Space'
-#     DeviceIds     = @('HID\VID_...')
-#     TriggerExes   = @('C:\...\RSI Launcher.exe')
-#     SecondaryExes = @('C:\...\JoyToKey.exe')
-#   }
-# )
 $script:Profiles = [System.Collections.ArrayList]::new()
+
+# Main default audio devices Windows returns to when no trigger exe is running and no profile is active.
+# An empty Id means "don't manage that device type".
+$script:DefaultAudio = [pscustomobject]@{
+    OutputId   = ''
+    OutputName = ''
+    InputId    = ''
+    InputName  = ''
+}
+
+# ---------- Push-to-Talk settings model ----------
+# Global:  { Enabled; Inputs=@({Id;Name}); Hotkeys=@({Vk;Mods}); DelayMs }
+# Profile: { Mode = 'Global' | 'Custom' | 'Off'; Inputs; Hotkeys; DelayMs }
+# Mods bit flags: 1 = Ctrl, 2 = Shift, 4 = Alt, 8 = Win. Vk = Windows virtual-key code (0x04-0x06 = mouse buttons).
+$script:PttDefaultDelayMs = 150
+$script:PttSuspended      = $false
+$script:PttStatus         = 'Off'
+$script:PttActive         = $false
+
+# HotkeyMode: 'PushToTalk' (muted until held), 'PushToMute' (live until held), 'Toggle' (each press flips muted/live)
+$script:PttHotkeyModes = @('PushToTalk', 'PushToMute', 'Toggle')
+
+function New-PttSettings([bool]$IsProfile = $false) {
+    if ($IsProfile) {
+        return [pscustomobject]@{ Mode = 'Global'; HotkeyMode = 'PushToTalk'; Inputs = @(); Hotkeys = @(); DelayMs = $script:PttDefaultDelayMs }
+    }
+    return [pscustomobject]@{ Enabled = $false; HotkeyMode = 'PushToTalk'; Inputs = @(); Hotkeys = @(); DelayMs = $script:PttDefaultDelayMs }
+}
+
+function Get-PttHotkeyModeText([string]$HotkeyMode) {
+    switch ($HotkeyMode) {
+        'PushToMute' { return 'Push-to-Mute' }
+        'Toggle'     { return 'Toggle' }
+    }
+    return 'Push-to-Talk'
+}
+
+function ConvertTo-PttSettings($Raw, [bool]$IsProfile = $false) {
+    $s = New-PttSettings -IsProfile $IsProfile
+    if (-not $Raw) { return $s }
+    if ($IsProfile) {
+        if (@('Global', 'Custom', 'Off') -contains [string]$Raw.Mode) { $s.Mode = [string]$Raw.Mode }
+    } else {
+        $s.Enabled = [bool]$Raw.Enabled
+    }
+    if ($script:PttHotkeyModes -contains [string]$Raw.HotkeyMode) { $s.HotkeyMode = [string]$Raw.HotkeyMode }
+    $s.Inputs = @($Raw.Inputs | Where-Object { $_ -and $_.Id } | ForEach-Object {
+        [pscustomobject]@{ Id = [string]$_.Id; Name = [string]$_.Name }
+    })
+    $s.Hotkeys = @($Raw.Hotkeys | Where-Object { $_ -and ([int]$_.Vk -gt 0) } | ForEach-Object {
+        [pscustomobject]@{ Vk = [int]$_.Vk; Mods = [int]$_.Mods }
+    })
+    $delay = $script:PttDefaultDelayMs
+    if ($null -ne $Raw.DelayMs) { $delay = [int]$Raw.DelayMs }
+    $s.DelayMs = [Math]::Max(0, [Math]::Min(1000, $delay))
+    return $s
+}
+
+$script:GlobalPtt = New-PttSettings -IsProfile $false
+
+# App-level settings (first-run flag, update preference)
+$script:AppSettings = [pscustomobject]@{
+    FirstRunDone      = $false
+    AutoCheckUpdates  = $false
+    AutoUpdate        = $false
+    LogLevel          = 'Info'
+    ShowNotifications = $true
+}
+
+# ---------- Profile model ----------
+# Per-profile performance options (applied while the profile is active, reverted when it ends)
+$script:PriorityChoices = @('Default', 'Normal', 'AboveNormal', 'High')
+
+function New-PerfSettings {
+    return [pscustomobject]@{
+        PowerPlan         = ''      # power plan GUID ('' = don't change)
+        PowerPlanName     = ''
+        UsbSuspendOff     = $false  # USB selective suspend off (stops controllers dropping out)
+        MouseAccelOff     = $false  # "Enhance pointer precision" off
+        FlushDns          = $false  # clear the DNS cache when the profile activates
+        TriggerPriority   = 'Default'
+        CloseApps         = @()     # .exe paths/names closed while the profile is active
+        RestartClosedApps = $true
+    }
+}
+
+function ConvertTo-PerfSettings($Raw) {
+    $s = New-PerfSettings
+    if (-not $Raw) { return $s }
+    $s.PowerPlan     = [string]$Raw.PowerPlan
+    $s.PowerPlanName = [string]$Raw.PowerPlanName
+    $s.UsbSuspendOff = [bool]$Raw.UsbSuspendOff
+    $s.MouseAccelOff = [bool]$Raw.MouseAccelOff
+    $s.FlushDns      = [bool]$Raw.FlushDns
+    if ($script:PriorityChoices -contains [string]$Raw.TriggerPriority) { $s.TriggerPriority = [string]$Raw.TriggerPriority }
+    $s.CloseApps = @($Raw.CloseApps | Where-Object { $_ } | ForEach-Object { [string]$_ })
+    if ($null -ne $Raw.RestartClosedApps) { $s.RestartClosedApps = [bool]$Raw.RestartClosedApps }
+    return $s
+}
+
+function New-ProfileObject([string]$Name) {
+    return [pscustomobject]@{
+        Name               = $Name
+        DeviceIds          = @()
+        TriggerExes        = @()
+        SecondaryExes      = @()
+        AudioOutputId      = ''
+        AudioOutputName    = ''
+        AudioInputId       = ''
+        AudioInputName     = ''
+        Ptt                = (New-PttSettings -IsProfile $true)
+        EnforceDeviceOrder = $false   # re-enable the controllers one by one, in DeviceIds order
+        DeviceOrderDelayMs = 750
+        Perf               = (New-PerfSettings)
+    }
+}
+
+function ConvertTo-ProfileObject($Raw) {
+    $o = New-ProfileObject ([string]$Raw.Name)
+    $o.DeviceIds       = @($Raw.DeviceIds | Where-Object { $_ } | ForEach-Object { [string]$_ })
+    $o.TriggerExes     = @($Raw.TriggerExes | Where-Object { $_ } | ForEach-Object { [string]$_ })
+    $o.SecondaryExes   = @($Raw.SecondaryExes | Where-Object { $_ } | ForEach-Object { [string]$_ })
+    $o.AudioOutputId   = [string]$Raw.AudioOutputId
+    $o.AudioOutputName = [string]$Raw.AudioOutputName
+    $o.AudioInputId    = [string]$Raw.AudioInputId
+    $o.AudioInputName  = [string]$Raw.AudioInputName
+    $o.Ptt             = ConvertTo-PttSettings $Raw.Ptt $true
+    $o.EnforceDeviceOrder = [bool]$Raw.EnforceDeviceOrder
+    if ($null -ne $Raw.DeviceOrderDelayMs) { $o.DeviceOrderDelayMs = [Math]::Max(100, [Math]::Min(5000, [int]$Raw.DeviceOrderDelayMs)) }
+    $o.Perf = ConvertTo-PerfSettings $Raw.Perf
+    return $o
+}
+
+# Deep copy through JSON (used by Duplicate and Export)
+function Copy-ProfileObject($ProfileObj, [string]$NewName) {
+    $c = ConvertTo-ProfileObject (($ProfileObj | ConvertTo-Json -Depth 10) | ConvertFrom-Json)
+    if ($NewName) { $c.Name = $NewName }
+    return $c
+}
+
+function Get-UniqueProfileName([string]$Base) {
+    $name = $Base
+    $n = 2
+    while ($script:Profiles | Where-Object { $_.Name -ieq $name }) { $name = "$Base ($n)"; $n++ }
+    return $name
+}
+
+# Registry backups for the system-wide tweaks (tweak id -> list of original values)
+$script:TweakBackups = @{}
+# What the active profile changed (power plan, USB suspend, mouse, closed apps), so it can be put back
+$script:PerfState = $null
 
 function Save-Config {
     try {
         $payload = [pscustomobject]@{
-            Profiles = @($script:Profiles)
+            Settings     = $script:AppSettings
+            DefaultAudio = $script:DefaultAudio
+            GlobalPtt    = $script:GlobalPtt
+            TweakBackups = $script:TweakBackups
+            PerfRestore  = $script:PerfState
+            Profiles     = @($script:Profiles)
         }
-        $payload | ConvertTo-Json -Depth 6 | Set-Content -Path $script:ConfigPath -Encoding UTF8
-        Write-Log "Saved $($script:Profiles.Count) profile(s) to profiles_config.json."
+        $payload | ConvertTo-Json -Depth 10 | Set-Content -LiteralPath $script:ConfigPath -Encoding UTF8
+        Write-Log "Saved $($script:Profiles.Count) profile(s) to profiles_config.json." 'Debug'
     } catch {
         Write-Log "Config save failed: $($_.Exception.Message)"
     }
@@ -154,18 +1453,39 @@ function Save-Config {
 
 function Load-Config {
     $script:Profiles.Clear()
-    if (Test-Path $script:ConfigPath) {
+    if (Test-Path -LiteralPath $script:ConfigPath) {
         try {
-            $raw = Get-Content $script:ConfigPath -Raw | ConvertFrom-Json
+            $raw = Get-Content -LiteralPath $script:ConfigPath -Raw | ConvertFrom-Json
             if ($raw -and $raw.Profiles) {
                 foreach ($p in $raw.Profiles) {
-                    $obj = [pscustomobject]@{
-                        Name          = [string]$p.Name
-                        DeviceIds     = @($p.DeviceIds | Where-Object { $_ })
-                        TriggerExes   = @($p.TriggerExes | Where-Object { $_ })
-                        SecondaryExes = @($p.SecondaryExes | Where-Object { $_ })
-                    }
-                    [void]$script:Profiles.Add($obj)
+                    if (-not $p.Name) { continue }
+                    [void]$script:Profiles.Add((ConvertTo-ProfileObject $p))
+                }
+            }
+            if ($raw -and $raw.Settings) {
+                $script:AppSettings.FirstRunDone = [bool]$raw.Settings.FirstRunDone
+                if ($null -ne $raw.Settings.AutoCheckUpdates) { $script:AppSettings.AutoCheckUpdates = [bool]$raw.Settings.AutoCheckUpdates }
+                if ($null -ne $raw.Settings.AutoUpdate) { $script:AppSettings.AutoUpdate = [bool]$raw.Settings.AutoUpdate }
+                if ($null -ne $raw.Settings.ShowNotifications) { $script:AppSettings.ShowNotifications = [bool]$raw.Settings.ShowNotifications }
+                if ($raw.Settings.LogLevel) {
+                    $lv = $script:LogLevels | Where-Object { $_ -ieq [string]$raw.Settings.LogLevel } | Select-Object -First 1
+                    if ($lv) { $script:AppSettings.LogLevel = [string]$lv }
+                }
+                Set-LogLevel $script:AppSettings.LogLevel
+            }
+            if ($raw -and $raw.TweakBackups) {
+                foreach ($prop in $raw.TweakBackups.PSObject.Properties) { $script:TweakBackups[$prop.Name] = @($prop.Value) }
+            }
+            if ($raw -and $raw.PerfRestore) { $script:PerfState = $raw.PerfRestore }
+            if ($raw -and $raw.GlobalPtt) {
+                $script:GlobalPtt = ConvertTo-PttSettings $raw.GlobalPtt $false
+            }
+            if ($raw -and $raw.DefaultAudio) {
+                $script:DefaultAudio = [pscustomobject]@{
+                    OutputId   = [string]$raw.DefaultAudio.OutputId
+                    OutputName = [string]$raw.DefaultAudio.OutputName
+                    InputId    = [string]$raw.DefaultAudio.InputId
+                    InputName  = [string]$raw.DefaultAudio.InputName
                 }
             }
             Write-Log "Loaded $($script:Profiles.Count) profile(s) from profiles_config.json."
@@ -175,7 +1495,168 @@ function Load-Config {
     }
 }
 
-# ---------- UI Dialog Helpers ----------
+# ---------- Controller Discovery & UI Dialog Helpers ----------
+function Get-DeviceDisplayStatus($DeviceObj) {
+    if (-not $DeviceObj) { return 'Unknown' }
+    if ($DeviceObj.Status -eq 'OK') { return 'Enabled' }
+
+    # Check Windows ConfigManagerErrorCode (22 = CM_PROB_DISABLED)
+    $errCode = $DeviceObj.ConfigManagerErrorCode
+    if ($null -eq $errCode -and $DeviceObj.InstanceId) {
+        $probProp = Get-PnpDeviceProperty -InstanceId $DeviceObj.InstanceId -KeyName 'DEVPKEY_Device_ProblemCode' -ErrorAction SilentlyContinue
+        if ($probProp) { $errCode = $probProp.Data }
+    }
+
+    if ($errCode -eq 22) { return 'Disabled' }
+    return [string]$DeviceObj.Status
+}
+
+function Get-AvailableGameControllers([switch]$All) {
+    $oemNames = @{}
+    $oemPaths = @(
+        'HKCU:\System\CurrentControlSet\Control\MediaProperties\PrivateProperties\Joystick\OEM\*',
+        'HKLM:\SYSTEM\CurrentControlSet\Control\MediaProperties\PrivateProperties\Joystick\OEM\*'
+    )
+    Get-ItemProperty -Path $oemPaths -ErrorAction SilentlyContinue | ForEach-Object {
+        if ($_.PSChildName -match 'VID_[0-9A-F]{4}&PID_[0-9A-F]{4}' -and $_.OEMName) {
+            $oemNames[$Matches[0]] = $_.OEMName
+        }
+    }
+
+    $devices = Get-PnpDevice -PresentOnly -Class HIDClass -ErrorAction SilentlyContinue | Where-Object {
+        $_.FriendlyName -like '*game controller*' -or $_.HardwareID -match 'HID_DEVICE_SYSTEM_GAME' -or
+        ($All -and $_.InstanceId -match '^HID\\VID_[0-9A-F]{4}&PID_[0-9A-F]{4}')
+    } | ForEach-Object {
+        $busDesc = (Get-PnpDeviceProperty -InstanceId $_.InstanceId -KeyName 'DEVPKEY_Device_BusReportedDeviceDesc' -ErrorAction SilentlyContinue).Data
+        $parentId = (Get-PnpDeviceProperty -InstanceId $_.InstanceId -KeyName 'DEVPKEY_Device_Parent' -ErrorAction SilentlyContinue).Data
+        $parentBusDesc = if ($parentId) {
+            (Get-PnpDeviceProperty -InstanceId $parentId -KeyName 'DEVPKEY_Device_BusReportedDeviceDesc' -ErrorAction SilentlyContinue).Data
+        }
+        $parentName = if ($parentId) {
+            (Get-PnpDevice -InstanceId $parentId -ErrorAction SilentlyContinue).FriendlyName
+        }
+
+        $vidPid = if ($_.InstanceId -match 'VID_[0-9A-F]{4}&PID_[0-9A-F]{4}') { $Matches[0] } else { $null }
+        $oemName = if ($vidPid) { $oemNames[$vidPid] } else { $null }
+
+        $actualProductName = ($busDesc, $parentBusDesc, $parentName, $oemName, $_.FriendlyName | Where-Object { $_ } | Select-Object -First 1)
+
+        [PSCustomObject]@{
+            DeviceManagerName = $_.FriendlyName
+            ActualProductName = [string]$actualProductName
+            InstanceId        = [string]$_.InstanceId
+            Status            = (Get-DeviceDisplayStatus $_)
+            VidPid            = [string]$vidPid
+            IsGameController  = [bool]($_.FriendlyName -like '*game controller*' -or $_.HardwareID -match 'HID_DEVICE_SYSTEM_GAME')
+        }
+    }
+
+    return @($devices | Sort-Object ActualProductName, InstanceId)
+}
+
+function Show-ControllerPickerDialog([string]$ProfileName, [string[]]$PreselectedIds = @()) {
+    $controllers = Get-AvailableGameControllers
+
+    # Preserve any previously saved InstanceIds that might currently be unplugged/offline
+    $knownMap = @{}
+    foreach ($c in $controllers) { $knownMap[$c.InstanceId] = $c }
+
+    $displayList = [System.Collections.ArrayList]::new()
+    foreach ($c in $controllers) {
+        [void]$displayList.Add($c)
+    }
+    foreach ($savedId in $PreselectedIds) {
+        if ($savedId -and -not $knownMap.ContainsKey($savedId)) {
+            $dev = Get-PnpDevice -InstanceId $savedId -ErrorAction SilentlyContinue
+            $fallbackName = if ($dev -and $dev.FriendlyName) { $dev.FriendlyName } else { 'Offline / Disconnected Device' }
+            [void]$displayList.Add([PSCustomObject]@{
+                DeviceManagerName = $fallbackName
+                ActualProductName = "$fallbackName (Offline)"
+                InstanceId        = [string]$savedId
+                Status            = (Get-DeviceDisplayStatus $dev)
+            })
+        }
+    }
+
+    if ($displayList.Count -eq 0) {
+        [void][System.Windows.Forms.MessageBox]::Show(
+            "No HID-compliant game controllers were detected on this system.`n`nMake sure your controllers are plugged in and try again.",
+            "Select Controllers - $ProfileName",
+            [System.Windows.Forms.MessageBoxButtons]::OK,
+            [System.Windows.Forms.MessageBoxIcon]::Warning
+        )
+        return $null
+    }
+
+    $preselectedSet = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+    foreach ($id in $PreselectedIds) {
+        if ($id) { [void]$preselectedSet.Add($id) }
+    }
+
+    $form = New-Object System.Windows.Forms.Form
+    $form.Text = "Select Controllers for '$ProfileName'"
+    $form.Size = New-Object System.Drawing.Size(660, 410)
+    $form.StartPosition = 'CenterScreen'
+    $form.FormBorderStyle = 'FixedDialog'
+    $form.MaximizeBox = $false
+    $form.MinimizeBox = $false
+    $form.TopMost = $true
+
+    $lbl = New-Object System.Windows.Forms.Label
+    $lbl.Text = "Check all game controllers that should be ENABLED when '$ProfileName' is active (unchecked devices in other profiles will be disabled):"
+    $lbl.Location = New-Object System.Drawing.Point(12, 12)
+    $lbl.Size = New-Object System.Drawing.Size(620, 32)
+    $form.Controls.Add($lbl)
+
+    $clb = New-Object System.Windows.Forms.CheckedListBox
+    $clb.Location = New-Object System.Drawing.Point(12, 48)
+    $clb.Size = New-Object System.Drawing.Size(620, 265)
+    $clb.CheckOnClick = $true
+    $clb.HorizontalScrollbar = $true
+
+    $indexToId = @{}
+    for ($i = 0; $i -lt $displayList.Count; $i++) {
+        $item = $displayList[$i]
+        $stateTag = if ($item.Status) { " [$($item.Status)]" } else { '' }
+        $label = "$($item.ActualProductName)$stateTag  -  ($($item.InstanceId))"
+        $idx = $clb.Items.Add($label)
+        $indexToId[$idx] = $item.InstanceId
+        if ($preselectedSet.Contains($item.InstanceId)) {
+            $clb.SetItemChecked($idx, $true)
+        }
+    }
+    $form.Controls.Add($clb)
+
+    $btnSave = New-Object System.Windows.Forms.Button
+    $btnSave.Text = 'Save Selection'
+    $btnSave.Location = New-Object System.Drawing.Point(416, 326)
+    $btnSave.Size = New-Object System.Drawing.Size(120, 30)
+    $btnSave.DialogResult = [System.Windows.Forms.DialogResult]::OK
+    $form.Controls.Add($btnSave)
+
+    $btnCancel = New-Object System.Windows.Forms.Button
+    $btnCancel.Text = 'Cancel'
+    $btnCancel.Location = New-Object System.Drawing.Point(544, 326)
+    $btnCancel.Size = New-Object System.Drawing.Size(88, 30)
+    $btnCancel.DialogResult = [System.Windows.Forms.DialogResult]::Cancel
+    $form.Controls.Add($btnCancel)
+
+    $form.AcceptButton = $btnSave
+    $form.CancelButton = $btnCancel
+
+    $result = $form.ShowDialog()
+    $selectedIds = $null
+    if ($result -eq [System.Windows.Forms.DialogResult]::OK) {
+        $picked = @()
+        foreach ($checkedIdx in $clb.CheckedIndices) {
+            $picked += $indexToId[$checkedIdx]
+        }
+        $selectedIds = @($picked)
+    }
+    $form.Dispose()
+    return ,$selectedIds
+}
+
 function Select-MultipleExes([string]$DialogTitle) {
     $dlg = New-Object System.Windows.Forms.OpenFileDialog
     $dlg.Filter = 'Executables (*.exe)|*.exe'
@@ -253,11 +1734,511 @@ function Show-RemoveItemsDialog([string]$Title, [string]$PromptText, [string[]]$
     return ,$remaining
 }
 
-function Get-CurrentlyEnabledControllerIds {
-    $enabled = Get-PnpDevice | Where-Object {
-        ($_.FriendlyName -like 'HID-compliant game controller*') -and ($_.Status -eq 'OK')
+# ---------- Audio Device Picker ----------
+function Initialize-AudioCombo($Combo, $Endpoints, [string]$NoneLabel, [string]$CurrentId, [string]$CurrentName) {
+    $ids = [System.Collections.ArrayList]::new()
+    [void]$Combo.Items.Add($NoneLabel)
+    [void]$ids.Add('')
+    foreach ($ep in $Endpoints) {
+        [void]$Combo.Items.Add([string]$ep.Name)
+        [void]$ids.Add([string]$ep.Id)
     }
-    return @($enabled | Select-Object -ExpandProperty InstanceId)
+
+    $selected = 0
+    if ($CurrentId) {
+        $found = $ids.IndexOf($CurrentId)
+        if ($found -lt 0) {
+            # Previously saved device that is currently unplugged / disabled: keep it selectable
+            $label = if ($CurrentName) { $CurrentName } else { $CurrentId }
+            [void]$Combo.Items.Add("$label (Not connected)")
+            [void]$ids.Add($CurrentId)
+            $found = $ids.Count - 1
+        }
+        $selected = $found
+    }
+    $Combo.SelectedIndex = $selected
+    return ,$ids
+}
+
+function Show-AudioPickerDialog {
+    param(
+        [string]$Title,
+        [string]$PromptText,
+        [string]$NoneLabel,
+        [string]$CurrentOutputId = '',
+        [string]$CurrentOutputName = '',
+        [string]$CurrentInputId = '',
+        [string]$CurrentInputName = ''
+    )
+
+    $outs = @([AudioSwitcher]::GetEndpoints($false))
+    $ins  = @([AudioSwitcher]::GetEndpoints($true))
+
+    $form = New-Object System.Windows.Forms.Form
+    $form.Text = $Title
+    $form.Size = New-Object System.Drawing.Size(620, 300)
+    $form.StartPosition = 'CenterScreen'
+    $form.FormBorderStyle = 'FixedDialog'
+    $form.MaximizeBox = $false
+    $form.MinimizeBox = $false
+    $form.TopMost = $true
+
+    $lbl = New-Object System.Windows.Forms.Label
+    $lbl.Text = $PromptText
+    $lbl.Location = New-Object System.Drawing.Point(12, 12)
+    $lbl.Size = New-Object System.Drawing.Size(580, 52)
+    $form.Controls.Add($lbl)
+
+    $lblOut = New-Object System.Windows.Forms.Label
+    $lblOut.Text = 'Output (playback) device:'
+    $lblOut.Location = New-Object System.Drawing.Point(12, 72)
+    $lblOut.Size = New-Object System.Drawing.Size(580, 18)
+    $form.Controls.Add($lblOut)
+
+    $cboOut = New-Object System.Windows.Forms.ComboBox
+    $cboOut.Location = New-Object System.Drawing.Point(12, 94)
+    $cboOut.Size = New-Object System.Drawing.Size(580, 24)
+    $cboOut.DropDownStyle = 'DropDownList'
+    $form.Controls.Add($cboOut)
+    $outIds = Initialize-AudioCombo $cboOut $outs $NoneLabel $CurrentOutputId $CurrentOutputName
+
+    $lblIn = New-Object System.Windows.Forms.Label
+    $lblIn.Text = 'Input (recording) device:'
+    $lblIn.Location = New-Object System.Drawing.Point(12, 130)
+    $lblIn.Size = New-Object System.Drawing.Size(580, 18)
+    $form.Controls.Add($lblIn)
+
+    $cboIn = New-Object System.Windows.Forms.ComboBox
+    $cboIn.Location = New-Object System.Drawing.Point(12, 152)
+    $cboIn.Size = New-Object System.Drawing.Size(580, 24)
+    $cboIn.DropDownStyle = 'DropDownList'
+    $form.Controls.Add($cboIn)
+    $inIds = Initialize-AudioCombo $cboIn $ins $NoneLabel $CurrentInputId $CurrentInputName
+
+    $btnSave = New-Object System.Windows.Forms.Button
+    $btnSave.Text = 'Save Selection'
+    $btnSave.Location = New-Object System.Drawing.Point(372, 200)
+    $btnSave.Size = New-Object System.Drawing.Size(120, 30)
+    $btnSave.DialogResult = [System.Windows.Forms.DialogResult]::OK
+    $form.Controls.Add($btnSave)
+
+    $btnCancel = New-Object System.Windows.Forms.Button
+    $btnCancel.Text = 'Cancel'
+    $btnCancel.Location = New-Object System.Drawing.Point(500, 200)
+    $btnCancel.Size = New-Object System.Drawing.Size(92, 30)
+    $btnCancel.DialogResult = [System.Windows.Forms.DialogResult]::Cancel
+    $form.Controls.Add($btnCancel)
+
+    $form.AcceptButton = $btnSave
+    $form.CancelButton = $btnCancel
+
+    $result = $form.ShowDialog()
+    $picked = $null
+    if ($result -eq [System.Windows.Forms.DialogResult]::OK) {
+        $oi = $cboOut.SelectedIndex
+        $ii = $cboIn.SelectedIndex
+        $outId = if ($oi -ge 0) { [string]$outIds[$oi] } else { '' }
+        $inId  = if ($ii -ge 0) { [string]$inIds[$ii] } else { '' }
+        $outName = if ($outId) { ([string]$cboOut.Items[$oi]) -replace '\s\(Not connected\)$', '' } else { '' }
+        $inName  = if ($inId)  { ([string]$cboIn.Items[$ii])  -replace '\s\(Not connected\)$', '' } else { '' }
+        $picked = [pscustomobject]@{
+            OutputId   = $outId
+            OutputName = $outName
+            InputId    = $inId
+            InputName  = $inName
+        }
+    }
+    $form.Dispose()
+    return $picked
+}
+
+# ---------- Push-to-Talk Dialogs ----------
+function Get-PttKeyName([int]$Vk) {
+    switch ($Vk) {
+        0x04 { return 'Middle Mouse Button' }
+        0x05 { return 'Mouse Button 4 (Back)' }
+        0x06 { return 'Mouse Button 5 (Forward)' }
+        0xA0 { return 'Left Shift' }
+        0xA1 { return 'Right Shift' }
+        0xA2 { return 'Left Ctrl' }
+        0xA3 { return 'Right Ctrl' }
+        0xA4 { return 'Left Alt' }
+        0xA5 { return 'Right Alt' }
+        0x5B { return 'Left Win' }
+        0x5C { return 'Right Win' }
+    }
+    $name = $null
+    try { $name = [PushToTalk]::GetKeyName($Vk) } catch { }
+    if (-not [string]::IsNullOrWhiteSpace($name)) { return $name }
+    try { return ([System.Windows.Forms.Keys]$Vk).ToString() } catch { return ('VK 0x{0:X2}' -f $Vk) }
+}
+
+function Get-PttHotkeyText($Hotkey) {
+    $parts = @()
+    $m = [int]$Hotkey.Mods
+    if ($m -band 1) { $parts += 'Ctrl' }
+    if ($m -band 2) { $parts += 'Shift' }
+    if ($m -band 4) { $parts += 'Alt' }
+    if ($m -band 8) { $parts += 'Win' }
+    $parts += (Get-PttKeyName ([int]$Hotkey.Vk))
+    return ($parts -join ' + ')
+}
+
+function Get-PttProfileSummary($ProfileObj) {
+    if (-not $ProfileObj -or -not $ProfileObj.Ptt) { return 'Global' }
+    switch ($ProfileObj.Ptt.Mode) {
+        'Off'    { return 'Off' }
+        'Custom' { return "Custom - $(Get-PttHotkeyModeText $ProfileObj.Ptt.HotkeyMode), $(@($ProfileObj.Ptt.Hotkeys).Count) key(s)" }
+    }
+    return 'Global'
+}
+
+# Records one hotkey through the global hook. Returns [pscustomobject]@{Vk;Mods} or $null.
+function Show-HotkeyCaptureDialog {
+    if (-not [PushToTalk]::HookInstalled) {
+        [void][System.Windows.Forms.MessageBox]::Show(
+            'The keyboard hook is not running, so hotkeys cannot be recorded. Check service_log.txt for details.',
+            'Record Mic Hotkey',
+            [System.Windows.Forms.MessageBoxButtons]::OK,
+            [System.Windows.Forms.MessageBoxIcon]::Error
+        )
+        return $null
+    }
+
+    $form = New-Object PttCaptureForm
+    $form.Text = 'Record Mic Hotkey'
+    $form.Size = New-Object System.Drawing.Size(470, 230)
+    $form.StartPosition = 'CenterScreen'
+    $form.FormBorderStyle = 'FixedDialog'
+    $form.MaximizeBox = $false
+    $form.MinimizeBox = $false
+    $form.TopMost = $true
+
+    $lbl = New-Object System.Windows.Forms.Label
+    $lbl.Text = "Press the key or key combination to use as a mic hotkey.`n`n" +
+        "- Hold Ctrl / Shift / Alt / Win, then press another key for a combination.`n" +
+        "- Press and release a modifier on its own to use just that key (e.g. Left Ctrl).`n" +
+        "- Middle and side mouse buttons (4 / 5) work too."
+    $lbl.Location = New-Object System.Drawing.Point(12, 12)
+    $lbl.Size = New-Object System.Drawing.Size(430, 76)
+    $form.Controls.Add($lbl)
+
+    $lblResult = New-Object System.Windows.Forms.Label
+    $lblResult.Text = 'Waiting for a key...'
+    $lblResult.Font = New-Object System.Drawing.Font('Segoe UI', 11, [System.Drawing.FontStyle]::Bold)
+    $lblResult.Location = New-Object System.Drawing.Point(12, 94)
+    $lblResult.Size = New-Object System.Drawing.Size(430, 28)
+    $form.Controls.Add($lblResult)
+
+    $btnAgain = New-Object System.Windows.Forms.Button
+    $btnAgain.Text = 'Record Again'
+    $btnAgain.Location = New-Object System.Drawing.Point(12, 140)
+    $btnAgain.Size = New-Object System.Drawing.Size(110, 30)
+    $form.Controls.Add($btnAgain)
+
+    $btnOk = New-Object System.Windows.Forms.Button
+    $btnOk.Text = 'Use This Hotkey'
+    $btnOk.Location = New-Object System.Drawing.Point(222, 140)
+    $btnOk.Size = New-Object System.Drawing.Size(120, 30)
+    $btnOk.Enabled = $false
+    $btnOk.DialogResult = [System.Windows.Forms.DialogResult]::OK
+    $form.Controls.Add($btnOk)
+
+    $btnCancel = New-Object System.Windows.Forms.Button
+    $btnCancel.Text = 'Cancel'
+    $btnCancel.Location = New-Object System.Drawing.Point(350, 140)
+    $btnCancel.Size = New-Object System.Drawing.Size(92, 30)
+    $btnCancel.DialogResult = [System.Windows.Forms.DialogResult]::Cancel
+    $form.Controls.Add($btnCancel)
+
+    $captured = @{ Vk = 0; Mods = 0 }
+
+    $btnAgain.Add_Click({
+        $captured.Vk = 0; $captured.Mods = 0
+        $btnOk.Enabled = $false
+        $lblResult.Text = 'Waiting for a key...'
+        [PushToTalk]::BeginCapture()
+    })
+
+    $pollTimer = New-Object System.Windows.Forms.Timer
+    $pollTimer.Interval = 30
+    $pollTimer.Add_Tick({
+        $vk = 0; $mods = 0
+        if ([PushToTalk]::TryGetCapture([ref]$vk, [ref]$mods)) {
+            $captured.Vk = $vk; $captured.Mods = $mods
+            $lblResult.Text = Get-PttHotkeyText ([pscustomobject]@{ Vk = $vk; Mods = $mods })
+            $btnOk.Enabled = $true
+        }
+    })
+
+    [PushToTalk]::BeginCapture()
+    $pollTimer.Start()
+    $result = $form.ShowDialog()
+    $pollTimer.Stop()
+    $pollTimer.Dispose()
+    [PushToTalk]::CancelCapture()
+    $form.Dispose()
+
+    if ($result -eq [System.Windows.Forms.DialogResult]::OK -and $captured.Vk -gt 0) {
+        return [pscustomobject]@{ Vk = [int]$captured.Vk; Mods = [int]$captured.Mods }
+    }
+    return $null
+}
+
+# Edits global (IsProfile = $false) or per-profile mic hotkey settings. Returns a new settings object, or $null on cancel.
+function Show-PttSettingsDialog {
+    param(
+        [string]$Title,
+        $Current,
+        [bool]$IsProfile = $false,
+        [string]$ProfileName = ''
+    )
+    if (-not $Current) { $Current = New-PttSettings -IsProfile $IsProfile }
+    $endpoints = @([AudioSwitcher]::GetEndpoints($true))
+
+    $form = New-Object System.Windows.Forms.Form
+    $form.Text = $Title
+    $form.Size = New-Object System.Drawing.Size(660, 600)
+    $form.StartPosition = 'CenterScreen'
+    $form.FormBorderStyle = 'FixedDialog'
+    $form.MaximizeBox = $false
+    $form.MinimizeBox = $false
+    $form.TopMost = $true
+
+    $editControls = [System.Collections.ArrayList]::new()
+
+    # --- Top: profile mode or global enable ---
+    $cboMode = $null
+    $chkEnable = $null
+    if ($IsProfile) {
+        $lblMode = New-Object System.Windows.Forms.Label
+        $lblMode.Text = "Mic hotkeys while '$ProfileName' is active:"
+        $lblMode.Location = New-Object System.Drawing.Point(12, 14)
+        $lblMode.Size = New-Object System.Drawing.Size(250, 20)
+        $form.Controls.Add($lblMode)
+
+        $cboMode = New-Object System.Windows.Forms.ComboBox
+        $cboMode.DropDownStyle = 'DropDownList'
+        $cboMode.Location = New-Object System.Drawing.Point(266, 11)
+        $cboMode.Size = New-Object System.Drawing.Size(366, 24)
+        [void]$cboMode.Items.Add('Use the global mic hotkey settings')
+        [void]$cboMode.Items.Add('Custom mic hotkey settings for this profile')
+        [void]$cboMode.Items.Add('Mic hotkeys OFF while this profile is active')
+        $cboMode.SelectedIndex = switch ($Current.Mode) { 'Custom' { 1 } 'Off' { 2 } default { 0 } }
+        $form.Controls.Add($cboMode)
+    } else {
+        $chkEnable = New-Object System.Windows.Forms.CheckBox
+        $chkEnable.Text = "Enable global mic hotkeys (used when no profile is active, and by profiles set to 'Use global')"
+        $chkEnable.Location = New-Object System.Drawing.Point(12, 12)
+        $chkEnable.Size = New-Object System.Drawing.Size(620, 24)
+        $chkEnable.Checked = [bool]$Current.Enabled
+        $form.Controls.Add($chkEnable)
+    }
+
+    # --- Hotkey mode ---
+    $lblHkMode = New-Object System.Windows.Forms.Label
+    $lblHkMode.Text = 'Hotkey mode:'
+    $lblHkMode.Location = New-Object System.Drawing.Point(12, 52)
+    $lblHkMode.Size = New-Object System.Drawing.Size(100, 20)
+    $form.Controls.Add($lblHkMode)
+
+    $cboHkMode = New-Object System.Windows.Forms.ComboBox
+    $cboHkMode.DropDownStyle = 'DropDownList'
+    $cboHkMode.Location = New-Object System.Drawing.Point(116, 49)
+    $cboHkMode.Size = New-Object System.Drawing.Size(516, 24)
+    [void]$cboHkMode.Items.Add('Push-to-Talk  -  inputs stay MUTED, and are live only while a hotkey is held')
+    [void]$cboHkMode.Items.Add('Push-to-Mute  -  inputs stay LIVE, and are muted only while a hotkey is held')
+    [void]$cboHkMode.Items.Add('Toggle  -  each hotkey press switches muted / live (starts muted)')
+    $cboHkMode.SelectedIndex = [Math]::Max(0, [array]::IndexOf($script:PttHotkeyModes, [string]$Current.HotkeyMode))
+    $form.Controls.Add($cboHkMode)
+    [void]$editControls.Add($lblHkMode)
+    [void]$editControls.Add($cboHkMode)
+
+    # --- Inputs ---
+    $lblIn = New-Object System.Windows.Forms.Label
+    $lblIn.Text = 'Inputs controlled by the hotkeys (microphones, line-in, etc.):'
+    $lblIn.Location = New-Object System.Drawing.Point(12, 88)
+    $lblIn.Size = New-Object System.Drawing.Size(620, 18)
+    $form.Controls.Add($lblIn)
+
+    $clbIn = New-Object System.Windows.Forms.CheckedListBox
+    $clbIn.Location = New-Object System.Drawing.Point(12, 110)
+    $clbIn.Size = New-Object System.Drawing.Size(620, 124)
+    $clbIn.CheckOnClick = $true
+    $clbIn.HorizontalScrollbar = $true
+    $form.Controls.Add($clbIn)
+
+    $inIds = [System.Collections.ArrayList]::new()
+    $inNames = [System.Collections.ArrayList]::new()
+    $savedIds = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+    foreach ($inp in @($Current.Inputs)) { if ($inp -and $inp.Id) { [void]$savedIds.Add([string]$inp.Id) } }
+    foreach ($ep in $endpoints) {
+        $idx = $clbIn.Items.Add([string]$ep.Name)
+        [void]$inIds.Add([string]$ep.Id)
+        [void]$inNames.Add([string]$ep.Name)
+        if ($savedIds.Contains([string]$ep.Id)) { $clbIn.SetItemChecked($idx, $true) }
+    }
+    foreach ($inp in @($Current.Inputs)) {
+        if ($inp -and $inp.Id -and -not ($inIds -contains [string]$inp.Id)) {
+            # Saved input that is currently unplugged / disabled: keep it selectable
+            $label = if ($inp.Name) { [string]$inp.Name } else { [string]$inp.Id }
+            $idx = $clbIn.Items.Add("$label (Not connected)")
+            [void]$inIds.Add([string]$inp.Id)
+            [void]$inNames.Add($label)
+            $clbIn.SetItemChecked($idx, $true)
+        }
+    }
+    [void]$editControls.Add($lblIn)
+    [void]$editControls.Add($clbIn)
+
+    # --- Hotkeys ---
+    $lblHk = New-Object System.Windows.Forms.Label
+    $lblHk.Text = 'Hotkeys - any one of them works:'
+    $lblHk.Location = New-Object System.Drawing.Point(12, 246)
+    $lblHk.Size = New-Object System.Drawing.Size(620, 18)
+    $form.Controls.Add($lblHk)
+
+    $lstHk = New-Object System.Windows.Forms.ListBox
+    $lstHk.Location = New-Object System.Drawing.Point(12, 268)
+    $lstHk.Size = New-Object System.Drawing.Size(470, 134)
+    $form.Controls.Add($lstHk)
+
+    $hotkeys = [System.Collections.ArrayList]::new()
+    foreach ($hk in @($Current.Hotkeys)) {
+        if ($hk -and [int]$hk.Vk -gt 0) {
+            [void]$hotkeys.Add([pscustomobject]@{ Vk = [int]$hk.Vk; Mods = [int]$hk.Mods })
+            [void]$lstHk.Items.Add((Get-PttHotkeyText $hk))
+        }
+    }
+
+    $btnAddHk = New-Object System.Windows.Forms.Button
+    $btnAddHk.Text = 'Add Hotkey...'
+    $btnAddHk.Location = New-Object System.Drawing.Point(492, 268)
+    $btnAddHk.Size = New-Object System.Drawing.Size(140, 30)
+    $form.Controls.Add($btnAddHk)
+
+    $btnRemHk = New-Object System.Windows.Forms.Button
+    $btnRemHk.Text = 'Remove Selected'
+    $btnRemHk.Location = New-Object System.Drawing.Point(492, 304)
+    $btnRemHk.Size = New-Object System.Drawing.Size(140, 30)
+    $form.Controls.Add($btnRemHk)
+
+    $btnAddHk.Add_Click({
+        $form.TopMost = $false
+        $newHk = Show-HotkeyCaptureDialog
+        $form.TopMost = $true
+        if ($newHk) {
+            $dup = $hotkeys | Where-Object { $_.Vk -eq $newHk.Vk -and $_.Mods -eq $newHk.Mods }
+            if ($dup) {
+                [void][System.Windows.Forms.MessageBox]::Show(
+                    "'$(Get-PttHotkeyText $newHk)' is already in the list.",
+                    'Duplicate Hotkey',
+                    [System.Windows.Forms.MessageBoxButtons]::OK,
+                    [System.Windows.Forms.MessageBoxIcon]::Information
+                )
+            } else {
+                [void]$hotkeys.Add($newHk)
+                [void]$lstHk.Items.Add((Get-PttHotkeyText $newHk))
+            }
+        }
+    })
+
+    $btnRemHk.Add_Click({
+        $sel = $lstHk.SelectedIndex
+        if ($sel -ge 0) {
+            $hotkeys.RemoveAt($sel)
+            $lstHk.Items.RemoveAt($sel)
+        }
+    })
+
+    [void]$editControls.Add($lblHk)
+    [void]$editControls.Add($lstHk)
+    [void]$editControls.Add($btnAddHk)
+    [void]$editControls.Add($btnRemHk)
+
+    # --- Release delay (Push-to-Talk / Push-to-Mute only) ---
+    $lblDelay = New-Object System.Windows.Forms.Label
+    $lblDelay.Text = 'Release delay (ms) - the held state lasts this long after the hotkey is released (0 - 1000):'
+    $lblDelay.Location = New-Object System.Drawing.Point(12, 418)
+    $lblDelay.Size = New-Object System.Drawing.Size(520, 20)
+    $form.Controls.Add($lblDelay)
+
+    $numDelay = New-Object System.Windows.Forms.NumericUpDown
+    $numDelay.Location = New-Object System.Drawing.Point(540, 415)
+    $numDelay.Size = New-Object System.Drawing.Size(92, 24)
+    $numDelay.Minimum = 0
+    $numDelay.Maximum = 1000
+    $numDelay.Increment = 10
+    $numDelay.Value = [Math]::Max(0, [Math]::Min(1000, [int]$Current.DelayMs))
+    $form.Controls.Add($numDelay)
+
+    $lblNote = New-Object System.Windows.Forms.Label
+    $lblNote.Text = 'Hotkeys are not blocked: the key still reaches your game/app. Inputs are unmuted again when mic hotkeys are turned off, suspended or the app exits.'
+    $lblNote.Location = New-Object System.Drawing.Point(12, 452)
+    $lblNote.Size = New-Object System.Drawing.Size(620, 34)
+    $lblNote.ForeColor = [System.Drawing.SystemColors]::GrayText
+    $form.Controls.Add($lblNote)
+
+    # --- Buttons ---
+    $btnSave = New-Object System.Windows.Forms.Button
+    $btnSave.Text = 'Save'
+    $btnSave.Location = New-Object System.Drawing.Point(432, 506)
+    $btnSave.Size = New-Object System.Drawing.Size(100, 30)
+    $btnSave.DialogResult = [System.Windows.Forms.DialogResult]::OK
+    $form.Controls.Add($btnSave)
+
+    $btnCancel = New-Object System.Windows.Forms.Button
+    $btnCancel.Text = 'Cancel'
+    $btnCancel.Location = New-Object System.Drawing.Point(540, 506)
+    $btnCancel.Size = New-Object System.Drawing.Size(92, 30)
+    $btnCancel.DialogResult = [System.Windows.Forms.DialogResult]::Cancel
+    $form.Controls.Add($btnCancel)
+
+    $form.AcceptButton = $btnSave
+    $form.CancelButton = $btnCancel
+
+    # Enable/disable controls: profile mode must be Custom; the delay doesn't apply to Toggle.
+    $applyUiState = {
+        $editable = if ($IsProfile) { $cboMode.SelectedIndex -eq 1 } else { $true }
+        foreach ($c in $editControls) { $c.Enabled = $editable }
+        $delayOn = $editable -and ($cboHkMode.SelectedIndex -ne 2)
+        $lblDelay.Enabled = $delayOn
+        $numDelay.Enabled = $delayOn
+    }
+    & $applyUiState
+    $cboHkMode.Add_SelectedIndexChanged({ & $applyUiState })
+    if ($IsProfile) { $cboMode.Add_SelectedIndexChanged({ & $applyUiState }) }
+
+    $result = $form.ShowDialog()
+    $picked = $null
+    if ($result -eq [System.Windows.Forms.DialogResult]::OK) {
+        $picked = New-PttSettings -IsProfile $IsProfile
+        if ($IsProfile) {
+            $picked.Mode = switch ($cboMode.SelectedIndex) { 1 { 'Custom' } 2 { 'Off' } default { 'Global' } }
+        } else {
+            $picked.Enabled = $chkEnable.Checked
+        }
+        $picked.HotkeyMode = $script:PttHotkeyModes[[Math]::Max(0, $cboHkMode.SelectedIndex)]
+        $selInputs = @()
+        foreach ($ci in $clbIn.CheckedIndices) {
+            $selInputs += [pscustomobject]@{ Id = [string]$inIds[$ci]; Name = [string]$inNames[$ci] }
+        }
+        $picked.Inputs  = @($selInputs)
+        $picked.Hotkeys = @($hotkeys | ForEach-Object { [pscustomobject]@{ Vk = [int]$_.Vk; Mods = [int]$_.Mods } })
+        $picked.DelayMs = [int]$numDelay.Value
+
+        $isOn = if ($IsProfile) { $picked.Mode -eq 'Custom' } else { $picked.Enabled }
+        if ($isOn -and ($picked.Inputs.Count -eq 0 -or $picked.Hotkeys.Count -eq 0)) {
+            [void][System.Windows.Forms.MessageBox]::Show(
+                "Saved, but mic hotkeys won't do anything here until at least one input AND one hotkey are selected.",
+                $Title,
+                [System.Windows.Forms.MessageBoxButtons]::OK,
+                [System.Windows.Forms.MessageBoxIcon]::Information
+            )
+        }
+    }
+    $form.Dispose()
+    return $picked
 }
 
 function New-CustomProfileWizard {
@@ -279,24 +2260,19 @@ function New-CustomProfileWizard {
         return
     }
 
-    # Step 1: Capture currently enabled HID game controllers
-    $deviceIds = @()
-    $capturePrompt = [System.Windows.Forms.MessageBox]::Show(
-        "Do you want to capture all currently ENABLED HID-compliant game controllers into '$profileName' right now?`n`n(Make sure only the controllers for '$profileName' are currently enabled in Device Manager.)",
-        "Capture Controllers for '$profileName'",
-        [System.Windows.Forms.MessageBoxButtons]::YesNo,
-        [System.Windows.Forms.MessageBoxIcon]::Question
-    )
-    if ($capturePrompt -eq [System.Windows.Forms.DialogResult]::Yes) {
-        $deviceIds = Get-CurrentlyEnabledControllerIds
-        if ($deviceIds.Count -eq 0) {
-            [void][System.Windows.Forms.MessageBox]::Show(
-                "No currently ENABLED HID-compliant game controllers were detected. You can capture them later from the profile's submenu.",
-                'No Enabled Controllers Found',
-                [System.Windows.Forms.MessageBoxButtons]::OK,
-                [System.Windows.Forms.MessageBoxIcon]::Warning
-            )
-        }
+    # Step 1: Pick game controllers from the interactive device list
+    $pickedIds = Show-ControllerPickerDialog -ProfileName $profileName
+    if ($null -eq $pickedIds) {
+        $continueWithoutDevs = [System.Windows.Forms.MessageBox]::Show(
+            "No controllers were selected for '$profileName'. Do you still want to continue creating this profile?",
+            "Continue Without Controllers?",
+            [System.Windows.Forms.MessageBoxButtons]::YesNo,
+            [System.Windows.Forms.MessageBoxIcon]::Question
+        )
+        if ($continueWithoutDevs -ne [System.Windows.Forms.DialogResult]::Yes) { return }
+        $deviceIds = @()
+    } else {
+        $deviceIds = @($pickedIds)
     }
 
     # Step 2: Select trigger executables
@@ -323,20 +2299,62 @@ function New-CustomProfileWizard {
         $secondaryExes = Select-MultipleExes "Select Secondary Applications to Launch for '$profileName'"
     }
 
-    $newProfile = [pscustomobject]@{
-        Name          = $profileName
-        DeviceIds     = @($deviceIds)
-        TriggerExes   = @($triggerExes)
-        SecondaryExes = @($secondaryExes)
+    # Step 4: Optional Windows default audio devices while this profile is active
+    $audioOutId = ''; $audioOutName = ''; $audioInId = ''; $audioInName = ''
+    $audioPrompt = [System.Windows.Forms.MessageBox]::Show(
+        "Would you like Windows' default audio output/input devices to change while '$profileName' is active?",
+        "Audio Devices for '$profileName'",
+        [System.Windows.Forms.MessageBoxButtons]::YesNo,
+        [System.Windows.Forms.MessageBoxIcon]::Question
+    )
+    if ($audioPrompt -eq [System.Windows.Forms.DialogResult]::Yes) {
+        $audioRes = Show-AudioPickerDialog -Title "Audio Devices - $profileName" `
+            -PromptText "Choose the audio devices Windows should use while '$profileName' is active. '(Use main default)' falls back to the main default audio setting." `
+            -NoneLabel '(Use main default)'
+        if ($null -ne $audioRes) {
+            $audioOutId = $audioRes.OutputId; $audioOutName = $audioRes.OutputName
+            $audioInId  = $audioRes.InputId;  $audioInName  = $audioRes.InputName
+        }
     }
+    $audioSummary = if ($audioOutId -or $audioInId) { 'Yes' } else { 'No (uses main default)' }
+
+    # Step 5: Optional profile-specific mic hotkeys (push-to-talk / push-to-mute / toggle)
+    $ptt = New-PttSettings -IsProfile $true
+    $pttPrompt = [System.Windows.Forms.MessageBox]::Show(
+        "Would you like '$profileName' to use its own mic hotkeys (Push-to-Talk, Push-to-Mute or Toggle)?`n`nChoose No to use the global mic hotkey settings (you can change this later from Manage Profiles).",
+        "Mic Hotkeys for '$profileName'",
+        [System.Windows.Forms.MessageBoxButtons]::YesNo,
+        [System.Windows.Forms.MessageBoxIcon]::Question
+    )
+    if ($pttPrompt -eq [System.Windows.Forms.DialogResult]::Yes) {
+        $seed = New-PttSettings -IsProfile $true
+        $seed.Mode = 'Custom'
+        $pttRes = Show-PttSettingsDialog -Title "Mic Hotkeys - $profileName" -Current $seed -IsProfile $true -ProfileName $profileName
+        if ($null -ne $pttRes) { $ptt = $pttRes }
+    }
+
+    $newProfile = New-ProfileObject $profileName
+    $newProfile.DeviceIds       = @($deviceIds)
+    $newProfile.TriggerExes     = @($triggerExes)
+    $newProfile.SecondaryExes   = @($secondaryExes)
+    $newProfile.AudioOutputId   = [string]$audioOutId
+    $newProfile.AudioOutputName = [string]$audioOutName
+    $newProfile.AudioInputId    = [string]$audioInId
+    $newProfile.AudioInputName  = [string]$audioInName
+    $newProfile.Ptt             = $ptt
 
     [void]$script:Profiles.Add($newProfile)
     Save-Config
     Rebuild-ContextMenu
     Write-Log "Created profile '$profileName' (Devices: $($deviceIds.Count), Triggers: $($triggerExes.Count), Secondary Apps: $($secondaryExes.Count))."
 
+    if ($script:ActiveProfileName -eq $profileName) {
+        Apply-ProfileState -TargetProfileName $profileName -ForceReapply $true
+    }
+    Update-PttEngine
+
     [void][System.Windows.Forms.MessageBox]::Show(
-        "Profile '$profileName' created!`n`n- Controllers captured: $($deviceIds.Count)`n- Trigger executables: $($triggerExes.Count)`n- Secondary apps to launch: $($secondaryExes.Count)",
+        "Profile '$profileName' created!`n`n- Controllers associated: $($deviceIds.Count)`n- Trigger executables: $($triggerExes.Count)`n- Secondary apps to launch: $($secondaryExes.Count)`n- Custom audio devices: $audioSummary`n- Mic hotkeys: $(Get-PttProfileSummary $newProfile)",
         'Profile Created',
         [System.Windows.Forms.MessageBoxButtons]::OK,
         [System.Windows.Forms.MessageBoxIcon]::Information
@@ -349,6 +2367,8 @@ Load-Config
 $script:ActiveProfileName   = ''
 $script:ManualOverrideName  = ''
 $script:IsPaused            = $false
+
+$script:AudioStartupApplied = $false
 
 function Get-AllManagedDeviceIds {
     $allIds = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
@@ -367,6 +2387,8 @@ function Set-DeviceStateById([string]$InstanceId, [bool]$Enable) {
     if ($Enable -and $dev.Status -ne 'OK') {
         Enable-PnpDevice -InstanceId $InstanceId -Confirm:$false -ErrorAction SilentlyContinue
         Write-Log "Enabled device: $InstanceId"
+    } elseif ($Enable) {
+        Write-Log "Device already enabled: $InstanceId" 'Debug'
     } elseif (-not $Enable -and $dev.Status -eq 'OK') {
         Disable-PnpDevice -InstanceId $InstanceId -Confirm:$false -ErrorAction SilentlyContinue
         Write-Log "Disabled device: $InstanceId"
@@ -410,7 +2432,7 @@ function Stop-SecondaryAppsForProfile($ProfileObj) {
 function Start-SecondaryAppsForProfile($ProfileObj) {
     if (-not $ProfileObj -or -not $ProfileObj.SecondaryExes) { return }
     foreach ($exePath in $ProfileObj.SecondaryExes) {
-        if (-not $exePath -or -not (Test-Path $exePath)) { continue }
+        if (-not $exePath -or -not (Test-Path -LiteralPath $exePath)) { continue }
         $procName = [System.IO.Path]::GetFileNameWithoutExtension($exePath)
         if (-not (Test-AnyProcessRunning @($procName))) {
             try {
@@ -423,6 +2445,573 @@ function Start-SecondaryAppsForProfile($ProfileObj) {
     }
 }
 
+# Picks the audio device to use for one direction: the profile's choice first, then the main default.
+# A choice is skipped if that device is not currently connected/active.
+function Resolve-AudioTarget([bool]$Capture, $ProfileObj) {
+    $candidates = @()
+    if ($ProfileObj) {
+        if ($Capture) {
+            $candidates += [pscustomobject]@{ Id = [string]$ProfileObj.AudioInputId; Name = [string]$ProfileObj.AudioInputName; Source = "profile '$($ProfileObj.Name)'" }
+        } else {
+            $candidates += [pscustomobject]@{ Id = [string]$ProfileObj.AudioOutputId; Name = [string]$ProfileObj.AudioOutputName; Source = "profile '$($ProfileObj.Name)'" }
+        }
+    }
+    if ($Capture) {
+        $candidates += [pscustomobject]@{ Id = [string]$script:DefaultAudio.InputId; Name = [string]$script:DefaultAudio.InputName; Source = 'main default' }
+    } else {
+        $candidates += [pscustomobject]@{ Id = [string]$script:DefaultAudio.OutputId; Name = [string]$script:DefaultAudio.OutputName; Source = 'main default' }
+    }
+
+    $active = @([AudioSwitcher]::GetEndpoints($Capture))
+    foreach ($c in $candidates) {
+        if (-not $c.Id) { continue }
+        if ($active | Where-Object { $_.Id -eq $c.Id }) { return $c }
+        Write-Log "Audio device '$($c.Name)' ($($c.Source)) is not available right now; trying next option." 'Debug'
+    }
+    return $null
+}
+
+# Sets Windows default audio output + input for the given profile (or the main default when $ProfileObj is $null).
+function Set-AudioForProfile($ProfileObj) {
+    foreach ($capture in @($false, $true)) {
+        $kind = if ($capture) { 'input' } else { 'output' }
+        try {
+            $target = Resolve-AudioTarget -Capture $capture -ProfileObj $ProfileObj
+            if (-not $target) { continue }
+            if ([AudioSwitcher]::SetDefault($target.Id, $script:AudioSetCommunicationsDevice)) {
+                Write-Log "Default audio $kind set to '$($target.Name)' ($($target.Source))."
+            } else {
+                Write-Log "Failed to set default audio $kind to '$($target.Name)' ($($target.Source))."
+            }
+        } catch {
+            Write-Log "Audio $kind switch error: $($_.Exception.Message)"
+        }
+    }
+}
+
+# ---------- Performance tweaks: power plans, USB selective suspend, mouse acceleration ----------
+$script:UsbSubGroup   = '2a737441-1930-4402-8d77-b2bebba308a3'
+$script:UsbSuspendSet = '48e6b7a6-50f5-4782-a5d4-53bb8f07e226'
+$script:UltimatePlanTemplate = 'e9a42b02-d5df-448d-aa00-03f14749eb61'
+$script:GuidPattern = '[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}'
+
+function Get-PowerPlans {
+    $plans = @()
+    try {
+        foreach ($line in @(& powercfg.exe /list 2>$null)) {
+            if ($line -match "($($script:GuidPattern))\s+\((.+?)\)(\s*\*)?") {
+                $plans += [pscustomobject]@{ Guid = $Matches[1].ToLowerInvariant(); Name = $Matches[2]; Active = [bool]$Matches[3] }
+            }
+        }
+    } catch { Write-Log "Power plan list failed: $($_.Exception.Message)" }
+    return $plans
+}
+
+function Get-ActivePowerPlan {
+    try {
+        $out = (& powercfg.exe /getactivescheme 2>$null) -join ' '
+        if ($out -match $script:GuidPattern) { return $Matches[0].ToLowerInvariant() }
+    } catch { }
+    return $null
+}
+
+function Set-ActivePowerPlan([string]$Guid) {
+    if (-not $Guid) { return }
+    & powercfg.exe /setactive $Guid 2>$null | Out-Null
+    Write-Log "Power plan set to $Guid."
+}
+
+# Returns @(ac, dc) for USB selective suspend on a plan (1 = enabled, 0 = disabled), or $null
+function Get-UsbSuspendValues([string]$Scheme) {
+    try {
+        $out = (& powercfg.exe /q $Scheme $script:UsbSubGroup $script:UsbSuspendSet 2>$null) -join "`n"
+        $hex = @([regex]::Matches($out, ':\s*0x([0-9a-fA-F]{8})') | ForEach-Object { [Convert]::ToInt32($_.Groups[1].Value, 16) })
+        if ($hex.Count -ge 2) { return @($hex[$hex.Count - 2], $hex[$hex.Count - 1]) }
+    } catch { }
+    return $null
+}
+
+function Set-UsbSuspendValues([string]$Scheme, [int]$Ac, [int]$Dc) {
+    & powercfg.exe /setacvalueindex $Scheme $script:UsbSubGroup $script:UsbSuspendSet $Ac 2>$null | Out-Null
+    & powercfg.exe /setdcvalueindex $Scheme $script:UsbSubGroup $script:UsbSuspendSet $Dc 2>$null | Out-Null
+    if ($Scheme -eq (Get-ActivePowerPlan)) { & powercfg.exe /setactive $Scheme 2>$null | Out-Null }   # re-apply so it takes effect now
+}
+
+function Get-MouseAccel {
+    try { return @([Win32Tweaks]::GetMouse()) } catch { return $null }
+}
+
+function Set-MouseAccel([int[]]$Values) {
+    try {
+        if ([Win32Tweaks]::SetMouse($Values[0], $Values[1], $Values[2])) { return $true }
+    } catch { Write-Log "Mouse setting failed: $($_.Exception.Message)" }
+    return $false
+}
+
+# Puts back everything the previous profile changed (also used at startup after a crash)
+function Restore-PerfState {
+    $st = $script:PerfState
+    if (-not $st) { return }
+    try {
+        if ($st.UsbScheme -and $null -ne $st.UsbAc) {
+            Set-UsbSuspendValues ([string]$st.UsbScheme) ([int]$st.UsbAc) ([int]$st.UsbDc)
+            Write-Log "USB selective suspend restored on plan $($st.UsbScheme)."
+        }
+        if ($st.PowerPrev -and ((Get-ActivePowerPlan) -ne [string]$st.PowerPrev)) {
+            Set-ActivePowerPlan ([string]$st.PowerPrev)
+        }
+        if ($st.MousePrev -and @($st.MousePrev).Count -eq 3) {
+            if (Set-MouseAccel ([int[]]@($st.MousePrev))) { Write-Log 'Mouse acceleration restored.' }
+        }
+        if ($st.RestartClosed) {
+            foreach ($path in @($st.Closed)) {
+                if (-not $path -or -not (Test-Path -LiteralPath $path)) { continue }
+                $pn = [System.IO.Path]::GetFileNameWithoutExtension($path)
+                if (-not (Test-AnyProcessRunning @($pn))) {
+                    try { Start-Process -FilePath $path; Write-Log "Restarted '$pn' (closed while the profile was active)." }
+                    catch { Write-Log "Couldn't restart '$path': $($_.Exception.Message)" }
+                }
+            }
+        }
+    } catch {
+        Write-Log "Restoring performance settings failed: $($_.Exception.Message)"
+    }
+    $script:PerfState = $null
+    $script:PrioritySet = @{}
+    Save-Config
+}
+
+function Apply-PerfForProfile($ProfileObj) {
+    if (-not $ProfileObj -or -not $ProfileObj.Perf) { return }
+    $perf = $ProfileObj.Perf
+    $st = [pscustomobject]@{ PowerPrev = $null; UsbScheme = $null; UsbAc = $null; UsbDc = $null; MousePrev = $null; Closed = @(); RestartClosed = [bool]$perf.RestartClosedApps }
+    $changed = $false
+
+    if ($perf.PowerPlan) {
+        $cur = Get-ActivePowerPlan
+        if ($cur -and $cur -ne $perf.PowerPlan) {
+            $st.PowerPrev = $cur
+            Set-ActivePowerPlan $perf.PowerPlan
+            $changed = $true
+        }
+    }
+    if ($perf.UsbSuspendOff) {
+        $scheme = Get-ActivePowerPlan
+        $vals = if ($scheme) { Get-UsbSuspendValues $scheme } else { $null }
+        if ($vals -and ($vals[0] -ne 0 -or $vals[1] -ne 0)) {
+            $st.UsbScheme = $scheme; $st.UsbAc = $vals[0]; $st.UsbDc = $vals[1]
+            Set-UsbSuspendValues $scheme 0 0
+            Write-Log "USB selective suspend turned off for '$($ProfileObj.Name)'."
+            $changed = $true
+        }
+    }
+    if ($perf.MouseAccelOff) {
+        $m = Get-MouseAccel
+        if ($m -and ($m[0] -ne 0 -or $m[1] -ne 0 -or $m[2] -ne 0)) {
+            $st.MousePrev = $m
+            if (Set-MouseAccel @(0, 0, 0)) { Write-Log "Mouse acceleration turned off for '$($ProfileObj.Name)'."; $changed = $true }
+        }
+    }
+    if ($perf.FlushDns) {
+        try { Clear-DnsClientCache -ErrorAction Stop; Write-Log 'DNS cache flushed.' }
+        catch { & ipconfig.exe /flushdns | Out-Null; Write-Log 'DNS cache flushed (ipconfig).' }
+    }
+    $closed = @()
+    foreach ($app in @($perf.CloseApps)) {
+        if (-not $app) { continue }
+        $pn = [System.IO.Path]::GetFileNameWithoutExtension($app)
+        foreach ($proc in @(Get-Process -Name $pn -ErrorAction SilentlyContinue)) {
+            $path = $null
+            try { $path = $proc.MainModule.FileName } catch { }
+            if (-not $path -and (Test-Path -LiteralPath $app)) { $path = $app }
+            try {
+                $proc | Stop-Process -Force -ErrorAction Stop
+                if ($path -and ($closed -notcontains $path)) { $closed += $path }
+            } catch { Write-Log "Couldn't close '$pn': $($_.Exception.Message)" }
+        }
+        if (@(Get-Process -Name $pn -ErrorAction SilentlyContinue).Count -eq 0) { Write-Log "Closed '$pn' while '$($ProfileObj.Name)' is active." 'Debug' }
+    }
+    if ($closed.Count -gt 0) { $st.Closed = $closed; $changed = $true; Write-Log "Closed $($closed.Count) app(s) for '$($ProfileObj.Name)'." }
+
+    if ($changed) {
+        $script:PerfState = $st
+        Save-Config   # persisted so a crash can still be undone at the next start
+    }
+}
+
+# Raises / lowers the priority of the active profile's trigger processes (each process once)
+$script:PrioritySet = @{}
+function Update-TriggerPriority {
+    $prof = $script:Profiles | Where-Object { $_.Name -eq $script:ActiveProfileName } | Select-Object -First 1
+    if (-not $prof -or -not $prof.Perf -or $prof.Perf.TriggerPriority -eq 'Default') { return }
+    $names = Get-ProcessNamesFromPaths $prof.TriggerExes
+    foreach ($n in $names) {
+        foreach ($proc in @(Get-Process -Name $n -ErrorAction SilentlyContinue)) {
+            if ($script:PrioritySet.ContainsKey($proc.Id)) { continue }
+            try {
+                $proc.PriorityClass = [System.Diagnostics.ProcessPriorityClass]$prof.Perf.TriggerPriority
+                Write-Log "Priority of $($proc.ProcessName) (PID $($proc.Id)) set to $($prof.Perf.TriggerPriority)."
+            } catch {
+                Write-LogOnce "prio-$($proc.Id)" "Couldn't set priority of $($proc.ProcessName) (PID $($proc.Id)): $($_.Exception.Message)"
+            }
+            $script:PrioritySet[$proc.Id] = $true
+        }
+    }
+}
+
+# Disables the profile's controllers, then re-enables them one at a time in the profile's order.
+# Windows and most games number controllers in the order they appear, so this sets that order.
+function Invoke-DeviceOrder($ProfileObj) {
+    $ids = @($ProfileObj.DeviceIds | Where-Object { $_ })
+    if ($ids.Count -lt 2) { return }
+    $delay = [Math]::Max(100, [int]$ProfileObj.DeviceOrderDelayMs)
+    Write-Log "Re-enabling $($ids.Count) controller(s) in order for '$($ProfileObj.Name)' ($delay ms apart)."
+    Set-Busy "Re-ordering controllers for '$($ProfileObj.Name)'..."
+    try {
+        foreach ($id in $ids) {
+            $dev = Get-PnpDevice -InstanceId $id -ErrorAction SilentlyContinue
+            if ($dev -and $dev.Status -eq 'OK') {
+                Disable-PnpDevice -InstanceId $id -Confirm:$false -ErrorAction SilentlyContinue
+            }
+            [System.Windows.Forms.Application]::DoEvents()
+        }
+        $n = 0
+        foreach ($id in $ids) {
+            $n++
+            $dev = Get-PnpDevice -InstanceId $id -ErrorAction SilentlyContinue
+            if (-not $dev -or $dev.Status -eq 'Unknown') { Write-Log "Order #${n}: $id not connected, skipped." 'Debug'; continue }
+            Enable-PnpDevice -InstanceId $id -Confirm:$false -ErrorAction SilentlyContinue
+            Write-Log "Order #${n}: enabled $id" 'Debug'
+            $until = [DateTime]::UtcNow.AddMilliseconds($delay)
+            while ([DateTime]::UtcNow -lt $until) { [System.Windows.Forms.Application]::DoEvents(); Start-Sleep -Milliseconds 25 }
+        }
+    } finally {
+        Clear-Busy
+    }
+}
+
+# ---------- System-wide tweaks (Tweaks tab) ----------
+# Registry items: Hive (HKCU/HKLM), Key, Name, Kind (DWord/String), Value (tweaked), Default (Windows default, $null = value absent)
+function Get-NagleItems {
+    $items = @()
+    $base = 'SYSTEM\CurrentControlSet\Services\Tcpip\Parameters\Interfaces'
+    try {
+        $root = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey($base)
+        if ($root) {
+            foreach ($sub in $root.GetSubKeyNames()) {
+                $k = $root.OpenSubKey($sub)
+                if (-not $k) { continue }
+                $ip = [string](@($k.GetValue('DhcpIPAddress')) -join '')
+                $static = [string](@($k.GetValue('IPAddress')) -join '')
+                $k.Close()
+                if (($ip -and $ip -ne '0.0.0.0') -or ($static -and $static -ne '0.0.0.0')) {
+                    $items += @{ Hive = 'HKLM'; Key = "$base\$sub"; Name = 'TcpAckFrequency'; Kind = 'DWord'; Value = 1; Default = $null }
+                    $items += @{ Hive = 'HKLM'; Key = "$base\$sub"; Name = 'TCPNoDelay'; Kind = 'DWord'; Value = 1; Default = $null }
+                }
+            }
+            $root.Close()
+        }
+    } catch { Write-Log "Network interface scan failed: $($_.Exception.Message)" }
+    return $items
+}
+
+$script:TweakDefs = @(
+    @{ Id = 'GameMode'; Name = 'Windows Game Mode on'; Category = 'Gaming'; Restart = ''
+       Description = 'Lets Windows prioritise the game you are playing and pause Windows Update installs and driver installs while it runs.'
+       Kind = 'Registry'; Items = { @(
+           @{ Hive = 'HKCU'; Key = 'Software\Microsoft\GameBar'; Name = 'AutoGameModeEnabled'; Kind = 'DWord'; Value = 1; Default = 1 },
+           @{ Hive = 'HKCU'; Key = 'Software\Microsoft\GameBar'; Name = 'AllowAutoGameMode'; Kind = 'DWord'; Value = 1; Default = 1 }) } },
+    @{ Id = 'GameDvrOff'; Name = 'Xbox Game Bar background recording off'; Category = 'Gaming'; Restart = 'Sign out'
+       Description = 'Turns off Game DVR / background capture, which records gameplay in the background and can cost frames.'
+       Kind = 'Registry'; Items = { @(
+           @{ Hive = 'HKCU'; Key = 'System\GameConfigStore'; Name = 'GameDVR_Enabled'; Kind = 'DWord'; Value = 0; Default = 1 },
+           @{ Hive = 'HKCU'; Key = 'Software\Microsoft\Windows\CurrentVersion\GameDVR'; Name = 'AppCaptureEnabled'; Kind = 'DWord'; Value = 0; Default = $null }) } },
+    @{ Id = 'GamesTaskPriority'; Name = 'Higher multimedia scheduling priority for games'; Category = 'Gaming'; Restart = 'Restart'
+       Description = 'Raises the MMCSS "Games" task (CPU priority 6, High scheduling and I/O category), which games registered with MMCSS use.'
+       Kind = 'Registry'; Items = { @(
+           @{ Hive = 'HKLM'; Key = 'SOFTWARE\Microsoft\Windows NT\CurrentVersion\Multimedia\SystemProfile\Tasks\Games'; Name = 'Priority'; Kind = 'DWord'; Value = 6; Default = 2 },
+           @{ Hive = 'HKLM'; Key = 'SOFTWARE\Microsoft\Windows NT\CurrentVersion\Multimedia\SystemProfile\Tasks\Games'; Name = 'Scheduling Category'; Kind = 'String'; Value = 'High'; Default = 'Medium' },
+           @{ Hive = 'HKLM'; Key = 'SOFTWARE\Microsoft\Windows NT\CurrentVersion\Multimedia\SystemProfile\Tasks\Games'; Name = 'SFIO Priority'; Kind = 'String'; Value = 'High'; Default = 'Normal' }) } },
+    @{ Id = 'NetThrottling'; Name = 'Network throttling off'; Category = 'Network'; Restart = 'Restart'
+       Description = 'Stops Windows limiting network packet processing while multimedia is playing, and reserves less CPU for background tasks (SystemResponsiveness 10).'
+       Kind = 'Registry'; Items = { @(
+           @{ Hive = 'HKLM'; Key = 'SOFTWARE\Microsoft\Windows NT\CurrentVersion\Multimedia\SystemProfile'; Name = 'NetworkThrottlingIndex'; Kind = 'DWord'; Value = -1; Default = 10 },
+           @{ Hive = 'HKLM'; Key = 'SOFTWARE\Microsoft\Windows NT\CurrentVersion\Multimedia\SystemProfile'; Name = 'SystemResponsiveness'; Kind = 'DWord'; Value = 10; Default = 20 }) } },
+    @{ Id = 'NagleOff'; Name = "Nagle's algorithm off (all connected adapters)"; Category = 'Network'; Restart = 'Restart'
+       Description = 'Sends small TCP packets immediately instead of batching them (TcpAckFrequency=1, TCPNoDelay=1). Can lower latency in games that use TCP; most modern games use UDP and are unaffected.'
+       Kind = 'Registry'; Items = { Get-NagleItems } },
+    @{ Id = 'UsbSuspendOff'; Name = 'USB selective suspend off (current power plan)'; Category = 'Input'; Restart = ''
+       Description = 'Stops Windows powering down idle USB ports, a common cause of controllers and wheels disconnecting or lagging on wake.'
+       Kind = 'UsbSuspend' },
+    @{ Id = 'MouseAccelOff'; Name = 'Mouse acceleration off (Enhance pointer precision)'; Category = 'Input'; Restart = ''
+       Description = 'Makes mouse movement 1:1 with your hand speed, which helps aim consistency. Applies immediately.'
+       Kind = 'Mouse' },
+    @{ Id = 'UltimatePlan'; Name = 'Add the Ultimate Performance power plan'; Category = 'Power'; Restart = ''
+       Description = "Adds Windows' hidden Ultimate Performance plan, which you can then pick for a profile on its Performance page. Uses more power."
+       Kind = 'UltimatePlan' }
+)
+
+function Get-RegValueInfo($Item) {
+    $hive = if ($Item.Hive -eq 'HKCU') { [Microsoft.Win32.Registry]::CurrentUser } else { [Microsoft.Win32.Registry]::LocalMachine }
+    $k = $hive.OpenSubKey($Item.Key)
+    if (-not $k) { return @{ Exists = $false; Value = $null } }
+    try {
+        $names = $k.GetValueNames()
+        if ($names -notcontains $Item.Name) { return @{ Exists = $false; Value = $null } }
+        return @{ Exists = $true; Value = $k.GetValue($Item.Name) }
+    } finally { $k.Close() }
+}
+
+function Set-RegValueInfo($Item, $Value, [bool]$Delete = $false) {
+    $hive = if ($Item.Hive -eq 'HKCU') { [Microsoft.Win32.Registry]::CurrentUser } else { [Microsoft.Win32.Registry]::LocalMachine }
+    if ($Delete) {
+        $k = $hive.OpenSubKey($Item.Key, $true)
+        if ($k) { try { $k.DeleteValue($Item.Name, $false) } finally { $k.Close() } }
+        return
+    }
+    $k = $hive.CreateSubKey($Item.Key)
+    try {
+        if ($Item.Kind -eq 'String') { $k.SetValue($Item.Name, [string]$Value, [Microsoft.Win32.RegistryValueKind]::String) }
+        else { $k.SetValue($Item.Name, [int]$Value, [Microsoft.Win32.RegistryValueKind]::DWord) }
+    } finally { $k.Close() }
+}
+
+function Test-RegItemApplied($Item) {
+    $info = Get-RegValueInfo $Item
+    if (-not $info.Exists) { return $false }
+    if ($Item.Kind -eq 'String') { return ([string]$info.Value -eq [string]$Item.Value) }
+    return ([int]$info.Value -eq [int]$Item.Value)
+}
+
+function Get-TweakStatus($Def) {
+    try {
+        switch ($Def.Kind) {
+            'Registry' {
+                $items = @(& $Def.Items)
+                if ($items.Count -eq 0) { return 'Not available' }
+                $hits = @($items | Where-Object { Test-RegItemApplied $_ }).Count
+                if ($hits -eq $items.Count) { return 'Applied' }
+                if ($hits -gt 0) { return 'Partly applied' }
+                return 'Not applied'
+            }
+            'UsbSuspend' {
+                $v = Get-UsbSuspendValues (Get-ActivePowerPlan)
+                if (-not $v) { return 'Not available' }
+                if ($v[0] -eq 0 -and $v[1] -eq 0) { return 'Applied' }
+                if ($v[0] -eq 0 -or $v[1] -eq 0) { return 'Partly applied' }
+                return 'Not applied'
+            }
+            'Mouse' {
+                $m = Get-MouseAccel
+                if (-not $m) { return 'Not available' }
+                if ($m[2] -eq 0) { return 'Applied' }
+                return 'Not applied'
+            }
+            'UltimatePlan' {
+                if (Get-PowerPlans | Where-Object { $_.Name -match 'Ultimate' }) { return 'Applied' }
+                return 'Not applied'
+            }
+        }
+    } catch { Write-Log "Tweak status '$($Def.Id)' failed: $($_.Exception.Message)" 'Debug' }
+    return 'Unknown'
+}
+
+function Invoke-TweakApply($Def) {
+    $backup = @()
+    switch ($Def.Kind) {
+        'Registry' {
+            foreach ($item in @(& $Def.Items)) {
+                $info = Get-RegValueInfo $item
+                $backup += [pscustomobject]@{ Hive = $item.Hive; Key = $item.Key; Name = $item.Name; Kind = $item.Kind; Existed = [bool]$info.Exists; Value = $info.Value }
+                Set-RegValueInfo $item $item.Value
+            }
+        }
+        'UsbSuspend' {
+            $scheme = Get-ActivePowerPlan
+            $v = Get-UsbSuspendValues $scheme
+            if (-not $v) { throw 'USB selective suspend is not available on this power plan.' }
+            $backup += [pscustomobject]@{ Scheme = $scheme; Ac = $v[0]; Dc = $v[1] }
+            Set-UsbSuspendValues $scheme 0 0
+        }
+        'Mouse' {
+            $m = Get-MouseAccel
+            if ($m) { $backup += [pscustomobject]@{ Mouse = @($m) } }
+            if (-not (Set-MouseAccel @(0, 0, 0))) { throw 'Windows did not accept the mouse setting.' }
+        }
+        'UltimatePlan' {
+            $out = (& powercfg.exe -duplicatescheme $script:UltimatePlanTemplate 2>&1) -join ' '
+            if ($out -match $script:GuidPattern) { $backup += [pscustomobject]@{ Plan = $Matches[0].ToLowerInvariant() } }
+            else { throw "powercfg could not add the plan: $out" }
+        }
+    }
+    # Keep the oldest backup: re-applying must not overwrite the true original values
+    if (-not $script:TweakBackups.ContainsKey($Def.Id)) { $script:TweakBackups[$Def.Id] = @($backup) }
+    Save-Config
+    Write-Log "Tweak applied: $($Def.Name)."
+}
+
+function Invoke-TweakRevert($Def) {
+    $backup = if ($script:TweakBackups.ContainsKey($Def.Id)) { @($script:TweakBackups[$Def.Id]) } else { @() }
+    switch ($Def.Kind) {
+        'Registry' {
+            if ($backup.Count -gt 0) {
+                foreach ($b in $backup) {
+                    $item = @{ Hive = $b.Hive; Key = $b.Key; Name = $b.Name; Kind = $b.Kind }
+                    if ($b.Existed) { Set-RegValueInfo $item $b.Value } else { Set-RegValueInfo $item $null $true }
+                }
+            } else {
+                # Applied outside this app: go back to Windows defaults
+                foreach ($item in @(& $Def.Items)) {
+                    if ($null -eq $item.Default) { Set-RegValueInfo $item $null $true } else { Set-RegValueInfo $item $item.Default }
+                }
+            }
+        }
+        'UsbSuspend' {
+            if ($backup.Count -gt 0) { Set-UsbSuspendValues ([string]$backup[0].Scheme) ([int]$backup[0].Ac) ([int]$backup[0].Dc) }
+            else { $s = Get-ActivePowerPlan; Set-UsbSuspendValues $s 1 1 }
+        }
+        'Mouse' {
+            $vals = if ($backup.Count -gt 0 -and $backup[0].Mouse) { [int[]]@($backup[0].Mouse) } else { @(6, 10, 1) }
+            [void](Set-MouseAccel $vals)
+        }
+        'UltimatePlan' {
+            $plans = @()
+            if ($backup.Count -gt 0 -and $backup[0].Plan) { $plans = @([string]$backup[0].Plan) }
+            else { $plans = @(Get-PowerPlans | Where-Object { $_.Name -match 'Ultimate' } | ForEach-Object { $_.Guid }) }
+            foreach ($g in $plans) {
+                if ($g -eq (Get-ActivePowerPlan)) { throw 'The Ultimate Performance plan is active. Switch to another plan first.' }
+                & powercfg.exe /delete $g 2>$null | Out-Null
+            }
+        }
+    }
+    $script:TweakBackups.Remove($Def.Id)
+    Save-Config
+    Write-Log "Tweak reverted: $($Def.Name)."
+}
+
+# ---------- Busy indicator (status bar in the manager window) ----------
+$script:BusyCount = 0
+function Set-Busy([string]$Text) {
+    $script:BusyCount++
+    if ($script:UI -and $script:UI.Form -and -not $script:UI.Form.IsDisposed) {
+        $script:UI.StatusText.Text = $Text
+        $script:UI.StatusProgress.Visible = $true
+        [System.Windows.Forms.Application]::DoEvents()
+    }
+}
+
+function Clear-Busy([string]$Text = 'Ready') {
+    $script:BusyCount = [Math]::Max(0, $script:BusyCount - 1)
+    if ($script:UI -and $script:UI.Form -and -not $script:UI.Form.IsDisposed) {
+        if ($script:BusyCount -eq 0) { $script:UI.StatusProgress.Visible = $false }
+        $script:UI.StatusText.Text = $Text
+    }
+}
+
+# ---------- Background tasks (slow scans run in a separate runspace so the window stays responsive) ----------
+$script:BgTasks = [System.Collections.ArrayList]::new()
+$script:BgTimer = New-Object System.Windows.Forms.Timer
+$script:BgTimer.Interval = 120
+$script:BgTimer.Add_Tick({
+    foreach ($t in @($script:BgTasks)) {
+        if (-not $t.Handle.IsCompleted) { continue }
+        [void]$script:BgTasks.Remove($t)
+        $result = $null; $err = $null
+        try {
+            $result = @($t.PS.EndInvoke($t.Handle))
+            if ($t.PS.Streams.Error.Count -gt 0) { $err = [string]$t.PS.Streams.Error[0] }
+        } catch { $err = $_.Exception.Message }
+        try { $t.PS.Runspace.Dispose(); $t.PS.Dispose() } catch { }
+        Clear-Busy $(if ($err) { "$($t.Name) finished with an error." } else { "$($t.Name) finished." })
+        if ($err) { Write-Log "$($t.Name): $err" 'Debug' }
+        try { & $t.OnDone $result $err } catch { Write-Log "$($t.Name) result handling failed: $($_.Exception.Message)" }
+    }
+    if ($script:BgTasks.Count -eq 0) { $script:BgTimer.Stop() }
+})
+
+function Start-BgTask([string]$Name, [string]$Script, [hashtable]$Parameters, [scriptblock]$OnDone) {
+    $rs = [runspacefactory]::CreateRunspace()
+    $rs.Open()
+    $ps = [powershell]::Create()
+    $ps.Runspace = $rs
+    [void]$ps.AddScript($Script)
+    if ($Parameters) { foreach ($k in $Parameters.Keys) { [void]$ps.AddParameter($k, $Parameters[$k]) } }
+    $handle = $ps.BeginInvoke()
+    [void]$script:BgTasks.Add(@{ Name = $Name; PS = $ps; Handle = $handle; OnDone = $OnDone })
+    Set-Busy "$Name..."
+    if (-not $script:BgTimer.Enabled) { $script:BgTimer.Start() }
+}
+
+# Device scan in the background: the scan functions are passed in as text and defined inside the runspace
+$script:DeviceScanScript = @'
+param([string]$Defs, [bool]$All)
+. ([scriptblock]::Create($Defs))
+Get-AvailableGameControllers -All:$All
+'@
+
+function Start-DeviceScan([bool]$All, [scriptblock]$OnDone) {
+    $defs = "function Get-DeviceDisplayStatus {`n$(${function:Get-DeviceDisplayStatus})`n}`nfunction Get-AvailableGameControllers {`n$(${function:Get-AvailableGameControllers})`n}"
+    Start-BgTask -Name 'Scanning USB controllers' -Script $script:DeviceScanScript -Parameters @{ Defs = $defs; All = $All } -OnDone $OnDone
+}
+
+# ---------- Push-to-Talk engine glue ----------
+# Which push-to-talk settings apply right now: the active profile's custom settings, OFF, or the global settings.
+function Get-EffectivePtt {
+    if ($script:PttSuspended) { return $null }
+    $prof = $script:Profiles | Where-Object { $_.Name -eq $script:ActiveProfileName } | Select-Object -First 1
+    if ($prof -and $prof.Ptt) {
+        if ($prof.Ptt.Mode -eq 'Off')    { return $null }
+        if ($prof.Ptt.Mode -eq 'Custom') { return [pscustomobject]@{ Settings = $prof.Ptt; Source = "profile '$($prof.Name)'" } }
+    }
+    if ($script:GlobalPtt.Enabled) { return [pscustomobject]@{ Settings = $script:GlobalPtt; Source = 'global' } }
+    return $null
+}
+
+function Get-AllPttInputIds {
+    $ids = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+    foreach ($inp in @($script:GlobalPtt.Inputs)) { if ($inp -and $inp.Id) { [void]$ids.Add([string]$inp.Id) } }
+    foreach ($prof in $script:Profiles) {
+        if ($prof.Ptt) { foreach ($inp in @($prof.Ptt.Inputs)) { if ($inp -and $inp.Id) { [void]$ids.Add([string]$inp.Id) } } }
+    }
+    return @($ids)
+}
+
+# Pushes the effective push-to-talk settings into the native engine (no-op if nothing changed).
+function Update-PttEngine {
+    try {
+        $eff = Get-EffectivePtt
+        $inputs  = if ($eff) { @($eff.Settings.Inputs | Where-Object { $_ -and $_.Id }) } else { @() }
+        $hotkeys = if ($eff) { @($eff.Settings.Hotkeys | Where-Object { $_ -and [int]$_.Vk -gt 0 }) } else { @() }
+
+        if ($eff -and $inputs.Count -gt 0 -and $hotkeys.Count -gt 0) {
+            $ids  = [string[]]@($inputs | ForEach-Object { [string]$_.Id })
+            $vks  = [int[]]@($hotkeys | ForEach-Object { [int]$_.Vk })
+            $mods = [int[]]@($hotkeys | ForEach-Object { [int]$_.Mods })
+            $modeIdx = [Math]::Max(0, [array]::IndexOf($script:PttHotkeyModes, [string]$eff.Settings.HotkeyMode))
+            [PushToTalk]::Configure($true, $ids, $vks, $mods, [int]$eff.Settings.DelayMs, [int]$modeIdx)
+            $status = "$(Get-PttHotkeyModeText $eff.Settings.HotkeyMode) ($($eff.Source))"
+            $script:PttActive = $true
+        } else {
+            [PushToTalk]::Configure($false, [string[]]@(), [int[]]@(), [int[]]@(), 0, 0)
+            $status = if ($script:PttSuspended) { 'Suspended' } else { 'Off' }
+            $script:PttActive = $false
+        }
+
+        if ($status -ne $script:PttStatus) {
+            if ($script:PttActive) {
+                $names = ($inputs | ForEach-Object { $_.Name }) -join ', '
+                $keys  = ($hotkeys | ForEach-Object { Get-PttHotkeyText $_ }) -join ', '
+                Write-Log "Mic hotkeys: $status - inputs: [$names], hotkeys: [$keys], release delay: $($eff.Settings.DelayMs) ms."
+            } else {
+                Write-Log "Mic hotkeys: $status (managed inputs unmuted)."
+            }
+        }
+        $script:PttStatus = $status
+    } catch {
+        Write-Log "Push-to-talk update error: $($_.Exception.Message)"
+    }
+}
+
 function Apply-ProfileState([string]$TargetProfileName, [bool]$ForceReapply = $false) {
     if (-not $ForceReapply -and ($script:ActiveProfileName -eq $TargetProfileName)) { return }
 
@@ -430,6 +3019,9 @@ function Apply-ProfileState([string]$TargetProfileName, [bool]$ForceReapply = $f
     $nextProfile = $script:Profiles | Where-Object { $_.Name -eq $TargetProfileName } | Select-Object -First 1
 
     Write-Log "Switching active profile from '$($script:ActiveProfileName)' to '$TargetProfileName'."
+    if ($nextProfile) {
+        Write-Log ("Profile '{0}': devices [{1}], secondary apps [{2}], audio out '{3}', audio in '{4}', mic hotkeys {5}" -f $nextProfile.Name, (@($nextProfile.DeviceIds) -join ', '), (@($nextProfile.SecondaryExes) -join ', '), $nextProfile.AudioOutputName, $nextProfile.AudioInputName, (Get-PttProfileSummary $nextProfile)) 'Debug'
+    }
 
     # Close secondary apps from previous profile that aren't shared with the new profile
     if ($prevProfile) {
@@ -448,6 +3040,10 @@ function Apply-ProfileState([string]$TargetProfileName, [bool]$ForceReapply = $f
         }
     }
 
+    # Put back what the previous profile's performance options changed
+    Restore-PerfState
+
+    $prevName = $script:ActiveProfileName
     $script:ActiveProfileName = if ($nextProfile) { $nextProfile.Name } else { '' }
 
     $targetDeviceSet = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
@@ -462,17 +3058,189 @@ function Apply-ProfileState([string]$TargetProfileName, [bool]$ForceReapply = $f
             Set-DeviceStateById -InstanceId $id -Enable $false
         }
     }
-    foreach ($id in $targetDeviceSet) {
-        Set-DeviceStateById -InstanceId $id -Enable $true
+    if ($nextProfile -and $nextProfile.EnforceDeviceOrder -and @($nextProfile.DeviceIds).Count -gt 1) {
+        Invoke-DeviceOrder $nextProfile
+    } else {
+        foreach ($id in $targetDeviceSet) {
+            Set-DeviceStateById -InstanceId $id -Enable $true
+        }
     }
+
+    # Switch Windows default audio devices (profile devices, or the main default when no profile is active)
+    Set-AudioForProfile $nextProfile
+
+    # Switch push-to-talk to this profile's settings (custom / off / global)
+    Update-PttEngine
+
+    # Performance options (power plan, USB suspend, mouse, DNS, closing apps)
+    if ($nextProfile) { Apply-PerfForProfile $nextProfile }
 
     # Launch secondary apps for the newly activated profile
     if ($nextProfile) {
         Start-SecondaryAppsForProfile $nextProfile
     }
 
+    if ($script:AppSettings.ShowNotifications -and ($prevName -ne $script:ActiveProfileName) -and $script:StartupDone) {
+        try {
+            $msg = if ($nextProfile) { "Profile '$($nextProfile.Name)' is now active." } else { "No profile active (idle)." }
+            $script:Tray.ShowBalloonTip(3000, $script:AppName, $msg, [System.Windows.Forms.ToolTipIcon]::Info)
+        } catch { }
+    }
+
     Update-Tooltip
     Rebuild-ContextMenu
+}
+
+# ---------- Settings window (same layout as cs2tility) ----------
+$script:SettingsDialog = $null
+function Show-SettingsDialog {
+    if ($script:SettingsDialog -and -not $script:SettingsDialog.IsDisposed) {
+        $script:SettingsDialog.Activate()
+        return
+    }
+    Write-Log 'Settings opened.' 'Debug'
+
+    $dlg = New-Object System.Windows.Forms.Form
+    $script:SettingsDialog = $dlg
+    $dlg.Text = "$($script:AppName) - Settings"
+    $dlg.FormBorderStyle = 'FixedDialog'
+    $dlg.MinimizeBox = $false
+    $dlg.MaximizeBox = $false
+    $dlg.StartPosition = 'CenterScreen'
+    $dlg.TopMost = $true
+    try { $dlg.Icon = $script:Tray.Icon } catch { }
+    $dlg.ClientSize = New-Object System.Drawing.Size(390, 350)
+
+    $chkStartup = New-Object System.Windows.Forms.CheckBox
+    $chkStartup.Text = 'Launch at Startup'
+    $chkStartup.AutoSize = $true
+    $chkStartup.Location = New-Object System.Drawing.Point(16, 16)
+    $chkStartup.Checked = (Test-Startup)
+
+    $chkAuto = New-Object System.Windows.Forms.CheckBox
+    $chkAuto.Text = 'Check for updates at startup'
+    $chkAuto.AutoSize = $true
+    $chkAuto.Location = New-Object System.Drawing.Point(16, 46)
+    $chkAuto.Checked = [bool]$script:AppSettings.AutoCheckUpdates
+
+    $chkAutoInst = New-Object System.Windows.Forms.CheckBox
+    $chkAutoInst.Text = 'Install updates automatically'
+    $chkAutoInst.AutoSize = $true
+    $chkAutoInst.Location = New-Object System.Drawing.Point(40, 70)
+    $chkAutoInst.Checked = [bool]$script:AppSettings.AutoUpdate -and [bool]$script:AppSettings.AutoCheckUpdates
+    $chkAutoInst.Enabled = $chkAuto.Checked
+
+    $btnUpdate = New-Object System.Windows.Forms.Button
+    $btnUpdate.Text = 'Check for Updates...'
+    $btnUpdate.Size = New-Object System.Drawing.Size(160, 28)
+    $btnUpdate.Location = New-Object System.Drawing.Point(16, 104)
+
+    $lblVer = New-Object System.Windows.Forms.Label
+    $lblVer.Text = "Installed version: $($script:AppVersion)"
+    $lblVer.ForeColor = [System.Drawing.SystemColors]::GrayText
+    $lblVer.AutoSize = $false
+    $lblVer.TextAlign = 'MiddleLeft'
+    $lblVer.Size = New-Object System.Drawing.Size(190, 28)
+    $lblVer.Location = New-Object System.Drawing.Point(188, 104)
+
+    $chkNotify = New-Object System.Windows.Forms.CheckBox
+    $chkNotify.Text = 'Show a notification when the active profile changes'
+    $chkNotify.AutoSize = $true
+    $chkNotify.Location = New-Object System.Drawing.Point(16, 144)
+    $chkNotify.Checked = [bool]$script:AppSettings.ShowNotifications
+
+    $lblLog = New-Object System.Windows.Forms.Label
+    $lblLog.Text = 'Logging:'
+    $lblLog.AutoSize = $false
+    $lblLog.TextAlign = 'MiddleLeft'
+    $lblLog.Size = New-Object System.Drawing.Size(60, 24)
+    $lblLog.Location = New-Object System.Drawing.Point(16, 182)
+
+    $cmbLog = New-Object System.Windows.Forms.ComboBox
+    $cmbLog.DropDownStyle = 'DropDownList'
+    [void]$cmbLog.Items.AddRange(@('Disabled', 'Info', 'Debug'))
+    $cmbLog.Size = New-Object System.Drawing.Size(120, 24)
+    $cmbLog.Location = New-Object System.Drawing.Point(80, 182)
+    $idx = $cmbLog.Items.IndexOf([string]$script:AppSettings.LogLevel)
+    $cmbLog.SelectedIndex = $(if ($idx -ge 0) { $idx } else { 1 })
+
+    $lblLogHelp = New-Object System.Windows.Forms.Label
+    $lblLogHelp.Text = "Disabled: no log is written.`nInfo: what the app does (profiles, devices, audio, mic hotkeys, updates).`nDebug: Info plus detailed diagnostics.`nLog file: $($script:LogPath)"
+    $lblLogHelp.ForeColor = [System.Drawing.SystemColors]::GrayText
+    $lblLogHelp.AutoSize = $false
+    $lblLogHelp.Size = New-Object System.Drawing.Size(358, 76)
+    $lblLogHelp.Location = New-Object System.Drawing.Point(16, 214)
+
+    $btnFolder = New-Object System.Windows.Forms.Button
+    $btnFolder.Text = 'Open config and logs folder'
+    $btnFolder.Size = New-Object System.Drawing.Size(200, 28)
+    $btnFolder.Location = New-Object System.Drawing.Point(16, 306)
+
+    $btnClose = New-Object System.Windows.Forms.Button
+    $btnClose.Text = 'Close'
+    $btnClose.Size = New-Object System.Drawing.Size(90, 28)
+    $btnClose.Location = New-Object System.Drawing.Point(284, 306)
+    $btnClose.DialogResult = [System.Windows.Forms.DialogResult]::Cancel
+    $dlg.CancelButton = $btnClose
+
+    $dlg.Controls.AddRange(@($chkStartup, $chkAuto, $chkAutoInst, $btnUpdate, $lblVer, $chkNotify, $lblLog, $cmbLog, $lblLogHelp, $btnFolder, $btnClose))
+
+    $chkStartup.Add_Click({
+        try { Set-Startup $chkStartup.Checked }
+        catch {
+            $chkStartup.Checked = (Test-Startup)
+            Write-Log "Startup toggle failed: $($_.Exception.Message)"
+            [void][System.Windows.Forms.MessageBox]::Show("Failed to update the startup setting:`n$($_.Exception.Message)", $script:AppName)
+        }
+    })
+    $chkAuto.Add_Click({
+        $script:AppSettings.AutoCheckUpdates = $chkAuto.Checked
+        # Automatic installation only makes sense while the startup check is on
+        $chkAutoInst.Enabled = $chkAuto.Checked
+        if (-not $chkAuto.Checked) { $chkAutoInst.Checked = $false; $script:AppSettings.AutoUpdate = $false }
+        Save-Config
+        Write-Log "Setting changed: check for updates at startup = $($chkAuto.Checked)"
+    })
+    $chkAutoInst.Add_Click({
+        $script:AppSettings.AutoUpdate = $chkAutoInst.Checked
+        Save-Config
+        Write-Log "Setting changed: install updates automatically = $($chkAutoInst.Checked)"
+    })
+    $chkNotify.Add_Click({
+        $script:AppSettings.ShowNotifications = $chkNotify.Checked
+        Save-Config
+        Write-Log "Setting changed: profile change notifications = $($chkNotify.Checked)"
+    })
+    $btnUpdate.Add_Click({ Check-ForUpdate $false })
+    $btnFolder.Add_Click({
+        try {
+            if (-not (Test-Path -LiteralPath $script:AppDir)) { New-Item -ItemType Directory -Path $script:AppDir -Force | Out-Null }
+            Save-Config   # make sure profiles_config.json exists before the folder opens
+            Write-Log "Opening $($script:AppDir) in Explorer." 'Debug'
+            if (Test-Path -LiteralPath $script:ConfigPath) {
+                Start-Process -FilePath 'explorer.exe' -ArgumentList ('/select,"{0}"' -f $script:ConfigPath)
+            } else {
+                Start-Process -FilePath 'explorer.exe' -ArgumentList ('"{0}"' -f $script:AppDir)
+            }
+        } catch {
+            Write-Log "Could not open the folder: $($_.Exception.Message)"
+            [void][System.Windows.Forms.MessageBox]::Show("Could not open the folder:`n$($_.Exception.Message)", $script:AppName)
+        }
+    })
+    $cmbLog.Add_SelectedIndexChanged({
+        $new = [string]$cmbLog.SelectedItem
+        if (-not $new -or $new -eq [string]$script:AppSettings.LogLevel) { return }
+        Write-Log "Log level changing from $($script:AppSettings.LogLevel) to $new."
+        $script:AppSettings.LogLevel = $new
+        Set-LogLevel $new
+        Save-Config
+        Write-Log "Log level is now $new."
+        if ($script:UI -and $script:UI.LogLevel) { $script:UI.LogLevel.SelectedItem = $new }
+    })
+
+    [void]$dlg.ShowDialog()
+    $dlg.Dispose()
+    $script:SettingsDialog = $null
 }
 
 # ---------- System Tray Icon & Menu ----------
@@ -489,7 +3257,7 @@ function Convert-BitmapToIcon([System.Drawing.Bitmap]$SourceBmp) {
 $script:Tray = New-Object System.Windows.Forms.NotifyIcon
 $script:Tray.Icon = [System.Drawing.SystemIcons]::Information
 
-$hasLocalIcon = (Test-Path $script:BaseIconPng) -or (Test-Path $script:BaseIconIco) -or (Test-Path $script:AppIconPng) -or (Test-Path $script:AppIconIco)
+$hasLocalIcon = (Test-Path -LiteralPath $script:BaseIconPng) -or (Test-Path -LiteralPath $script:BaseIconIco) -or (Test-Path -LiteralPath $script:AppIconPng) -or (Test-Path -LiteralPath $script:AppIconIco)
 if (-not $hasLocalIcon) {
     try {
         Invoke-WebRequest -Uri $script:IconRepoUrl -OutFile $script:AppIconIco -UseBasicParsing
@@ -498,7 +3266,7 @@ if (-not $hasLocalIcon) {
 
 $iconLoaded = $false
 foreach ($pngCandidate in @($script:BaseIconPng, $script:AppIconPng)) {
-    if (-not $iconLoaded -and (Test-Path $pngCandidate)) {
+    if (-not $iconLoaded -and (Test-Path -LiteralPath $pngCandidate)) {
         try {
             $src = New-Object System.Drawing.Bitmap($pngCandidate)
             $script:Tray.Icon = Convert-BitmapToIcon $src
@@ -508,7 +3276,7 @@ foreach ($pngCandidate in @($script:BaseIconPng, $script:AppIconPng)) {
     }
 }
 foreach ($icoCandidate in @($script:BaseIconIco, $script:AppIconIco)) {
-    if (-not $iconLoaded -and (Test-Path $icoCandidate)) {
+    if (-not $iconLoaded -and (Test-Path -LiteralPath $icoCandidate)) {
         try {
             $script:Tray.Icon = New-Object System.Drawing.Icon($icoCandidate)
             $iconLoaded = $true
@@ -537,8 +3305,14 @@ function Update-Tooltip {
         'Idle'
     }
     $text = "Controller Monitor - $status"
+    if ($script:PttActive) {
+        $micState = '?'
+        try { $micState = if ([PushToTalk]::IsMicOpen) { 'LIVE' } else { 'MUTED' } } catch { }
+        $text += " | Mic: $micState"
+    }
     if ($text.Length -gt 63) { $text = $text.Substring(0, 63) }
     $script:Tray.Text = $text
+    if ($script:UI -and -not $script:UI.Form.IsDisposed -and $script:UI.Form.Visible) { Update-ManagerHeader }
 }
 
 $script:Menu = New-Object System.Windows.Forms.ContextMenuStrip
@@ -546,6 +3320,12 @@ $script:Tray.ContextMenuStrip = $script:Menu
 
 function Rebuild-ContextMenu {
     $script:Menu.Items.Clear()
+
+    $miOpen = New-Object System.Windows.Forms.ToolStripMenuItem('Open Manager...')
+    $miOpen.Font = New-Object System.Drawing.Font($miOpen.Font, [System.Drawing.FontStyle]::Bold)
+    $miOpen.Add_Click({ Show-Manager })
+    [void]$script:Menu.Items.Add($miOpen)
+    [void]$script:Menu.Items.Add('-')
 
     # 1. Standalone On-Demand Manual Profile Toggles
     if ($script:Profiles.Count -eq 0) {
@@ -591,34 +3371,68 @@ function Rebuild-ContextMenu {
     } else {
         foreach ($prof in $script:Profiles) {
             $pObj = $prof
-            $pSub = New-Object System.Windows.Forms.ToolStripMenuItem("$($pObj.Name)  [Devs: $($pObj.DeviceIds.Count) | Trigs: $($pObj.TriggerExes.Count) | Apps: $($pObj.SecondaryExes.Count)]")
+            $audioTag = if ($pObj.AudioOutputId -or $pObj.AudioInputId) { 'Custom' } else { 'Default' }
+            $pSub = New-Object System.Windows.Forms.ToolStripMenuItem("$($pObj.Name)  [Devs: $($pObj.DeviceIds.Count) | Trigs: $($pObj.TriggerExes.Count) | Apps: $($pObj.SecondaryExes.Count) | Audio: $audioTag | PTT: $(Get-PttProfileSummary $pObj)]")
 
-            # Capture Controllers
-            $miCap = New-Object System.Windows.Forms.ToolStripMenuItem('Save Currently Enabled Controllers to This Profile')
-            $miCap.Tag = $pObj
-            $miCap.Add_Click({
+            # Select / Modify Controllers via Picker
+            $miPickDevs = New-Object System.Windows.Forms.ToolStripMenuItem('Select Controllers for This Profile...')
+            $miPickDevs.Tag = $pObj
+            $miPickDevs.Add_Click({
                 param($sender, $e)
                 $target = $sender.Tag
-                $ids = Get-CurrentlyEnabledControllerIds
-                if ($ids.Count -eq 0) {
-                    [void][System.Windows.Forms.MessageBox]::Show(
-                        "No currently ENABLED HID-compliant game controllers were found.`n`nEnable the controllers in Device Manager first, then try again.",
-                        "Capture Controllers - $($target.Name)",
-                        [System.Windows.Forms.MessageBoxButtons]::OK,
-                        [System.Windows.Forms.MessageBoxIcon]::Warning
-                    )
-                    return
+                $picked = Show-ControllerPickerDialog -ProfileName $target.Name -PreselectedIds $target.DeviceIds
+                if ($null -ne $picked) {
+                    $target.DeviceIds = @($picked)
+                    Save-Config
+                    Rebuild-ContextMenu
+                    Write-Log "Updated '$($target.Name)' with $($picked.Count) controller(s)."
+                    if ($script:ActiveProfileName -eq $target.Name) {
+                        Apply-ProfileState -TargetProfileName $target.Name -ForceReapply $true
+                    }
                 }
-                $target.DeviceIds = @($ids)
-                Save-Config
-                Rebuild-ContextMenu
-                Write-Log "Updated '$($target.Name)' with $($ids.Count) controller(s)."
-                [void][System.Windows.Forms.MessageBox]::Show(
-                    "Saved $($ids.Count) controller(s) to '$($target.Name)':`n`n$($ids -join "`n")",
-                    'Controllers Saved',
-                    [System.Windows.Forms.MessageBoxButtons]::OK,
-                    [System.Windows.Forms.MessageBoxIcon]::Information
-                )
+            })
+
+            # Set Audio Devices for this profile
+            $miAudio = New-Object System.Windows.Forms.ToolStripMenuItem('Set Audio Devices for This Profile...')
+            $miAudio.Tag = $pObj
+            $miAudio.Add_Click({
+                param($sender, $e)
+                $target = $sender.Tag
+                $res = Show-AudioPickerDialog -Title "Audio Devices - $($target.Name)" `
+                    -PromptText "Choose the audio devices Windows should use while '$($target.Name)' is active. '(Use main default)' falls back to the main default audio setting." `
+                    -NoneLabel '(Use main default)' `
+                    -CurrentOutputId $target.AudioOutputId -CurrentOutputName $target.AudioOutputName `
+                    -CurrentInputId $target.AudioInputId -CurrentInputName $target.AudioInputName
+                if ($null -ne $res) {
+                    $target.AudioOutputId   = $res.OutputId
+                    $target.AudioOutputName = $res.OutputName
+                    $target.AudioInputId    = $res.InputId
+                    $target.AudioInputName  = $res.InputName
+                    Save-Config
+                    Rebuild-ContextMenu
+                    Write-Log "Updated audio devices for '$($target.Name)' (Output: '$($res.OutputName)', Input: '$($res.InputName)')."
+                    if ($script:ActiveProfileName -eq $target.Name) {
+                        Apply-ProfileState -TargetProfileName $target.Name -ForceReapply $true
+                    }
+                }
+            })
+
+            # Push-to-talk for this profile
+            $miPttProf = New-Object System.Windows.Forms.ToolStripMenuItem('Set Mic Hotkeys (PTT / PTM / Toggle) for This Profile...')
+            $miPttProf.Tag = $pObj
+            $miPttProf.Add_Click({
+                param($sender, $e)
+                $target = $sender.Tag
+                $res = Show-PttSettingsDialog -Title "Mic Hotkeys - $($target.Name)" -Current $target.Ptt -IsProfile $true -ProfileName $target.Name
+                if ($null -ne $res) {
+                    if ($target.PSObject.Properties['Ptt']) { $target.Ptt = $res }
+                    else { $target | Add-Member -NotePropertyName Ptt -NotePropertyValue $res }
+                    Save-Config
+                    Write-Log "Updated mic hotkeys for '$($target.Name)' (Mode: $($res.Mode), HotkeyMode: $($res.HotkeyMode), Inputs: $(@($res.Inputs).Count), Hotkeys: $(@($res.Hotkeys).Count), Delay: $($res.DelayMs) ms)."
+                    Update-PttEngine
+                    Update-Tooltip
+                    Rebuild-ContextMenu
+                }
             })
 
             # Add Trigger Exes
@@ -712,7 +3526,9 @@ function Rebuild-ContextMenu {
                 }
             })
 
-            [void]$pSub.DropDownItems.Add($miCap)
+            [void]$pSub.DropDownItems.Add($miPickDevs)
+            [void]$pSub.DropDownItems.Add($miAudio)
+            [void]$pSub.DropDownItems.Add($miPttProf)
             [void]$pSub.DropDownItems.Add('-')
             [void]$pSub.DropDownItems.Add($miAddTrig)
             [void]$pSub.DropDownItems.Add($miRemTrig)
@@ -727,6 +3543,66 @@ function Rebuild-ContextMenu {
     }
     [void]$script:Menu.Items.Add($miManage)
 
+    # Main default audio devices (used when no trigger exe is running and no profile is active)
+    $miMainAudio = New-Object System.Windows.Forms.ToolStripMenuItem('Main Default Audio Devices...')
+    $miMainAudio.Add_Click({
+        param($sender, $e)
+        $res = Show-AudioPickerDialog -Title 'Main Default Audio Devices' `
+            -PromptText "Windows returns to these default devices whenever no trigger executable is running and no profile is active. Choose '(Don't change)' to leave that device type alone." `
+            -NoneLabel "(Don't change)" `
+            -CurrentOutputId $script:DefaultAudio.OutputId -CurrentOutputName $script:DefaultAudio.OutputName `
+            -CurrentInputId $script:DefaultAudio.InputId -CurrentInputName $script:DefaultAudio.InputName
+        if ($null -ne $res) {
+            $script:DefaultAudio.OutputId   = $res.OutputId
+            $script:DefaultAudio.OutputName = $res.OutputName
+            $script:DefaultAudio.InputId    = $res.InputId
+            $script:DefaultAudio.InputName  = $res.InputName
+            Save-Config
+            Write-Log "Updated main default audio (Output: '$($res.OutputName)', Input: '$($res.InputName)')."
+            $activeObj = $script:Profiles | Where-Object { $_.Name -eq $script:ActiveProfileName } | Select-Object -First 1
+            Set-AudioForProfile $activeObj
+        }
+    })
+    [void]$script:Menu.Items.Add($miMainAudio)
+
+    # Push-to-talk submenu
+    $miPtt = New-Object System.Windows.Forms.ToolStripMenuItem('Mic Hotkeys')
+
+    $miPttStatus = New-Object System.Windows.Forms.ToolStripMenuItem("Status: $($script:PttStatus)")
+    $miPttStatus.Enabled = $false
+
+    $miPttGlobal = New-Object System.Windows.Forms.ToolStripMenuItem('Global Mic Hotkey Settings...')
+    $miPttGlobal.Add_Click({
+        param($sender, $e)
+        $res = Show-PttSettingsDialog -Title 'Global Mic Hotkey Settings' -Current $script:GlobalPtt -IsProfile $false
+        if ($null -ne $res) {
+            $script:GlobalPtt = $res
+            Save-Config
+            Write-Log "Updated global mic hotkeys (Enabled: $($res.Enabled), HotkeyMode: $($res.HotkeyMode), Inputs: $(@($res.Inputs).Count), Hotkeys: $(@($res.Hotkeys).Count), Delay: $($res.DelayMs) ms)."
+            Update-PttEngine
+            Update-Tooltip
+            Rebuild-ContextMenu
+        }
+    })
+
+    $miPttSuspend = New-Object System.Windows.Forms.ToolStripMenuItem('Suspend Mic Hotkeys (unmute inputs)')
+    $miPttSuspend.CheckOnClick = $true
+    $miPttSuspend.Checked = $script:PttSuspended
+    $miPttSuspend.Add_Click({
+        param($sender, $e)
+        $script:PttSuspended = $sender.Checked
+        Write-Log $(if ($script:PttSuspended) { 'Mic hotkeys suspended by user.' } else { 'Mic hotkeys resumed by user.' })
+        Update-PttEngine
+        Update-Tooltip
+        Rebuild-ContextMenu
+    })
+
+    [void]$miPtt.DropDownItems.Add($miPttStatus)
+    [void]$miPtt.DropDownItems.Add('-')
+    [void]$miPtt.DropDownItems.Add($miPttGlobal)
+    [void]$miPtt.DropDownItems.Add($miPttSuspend)
+    [void]$script:Menu.Items.Add($miPtt)
+
     [void]$script:Menu.Items.Add('-')
 
     # 4. Standard System Tray Controls
@@ -740,59 +3616,1457 @@ function Rebuild-ContextMenu {
         Write-Log $(if ($script:IsPaused) { 'Polling paused by user.' } else { 'Polling resumed by user.' })
     })
 
-    $miStartup = New-Object System.Windows.Forms.ToolStripMenuItem('Launch at Startup')
-    $miStartup.CheckOnClick = $true
-    $miStartup.Checked = Test-Startup
-    $miStartup.Add_Click({
-        param($sender, $e)
-        try {
-            Set-Startup $sender.Checked
-        } catch {
-            $sender.Checked = Test-Startup
-            [void][System.Windows.Forms.MessageBox]::Show(
-                "Failed to update startup setting: $($_.Exception.Message)",
-                'Controller Profile Monitor',
-                [System.Windows.Forms.MessageBoxButtons]::OK,
-                [System.Windows.Forms.MessageBoxIcon]::Error
-            )
-        }
-    })
-
-    $miLogs = New-Object System.Windows.Forms.ToolStripMenuItem('Open Config / Logs Folder')
-    $miLogs.Add_Click({ Start-Process explorer.exe $script:AppDir })
+    $miSettings = New-Object System.Windows.Forms.ToolStripMenuItem('Settings...')
+    $miSettings.Add_Click({ try { Show-SettingsDialog } catch { Write-Log "Settings error: $($_.Exception.Message)" } })
 
     $miExit = New-Object System.Windows.Forms.ToolStripMenuItem('Exit')
     $miExit.Add_Click({
         Write-Log 'Exiting Tray Application...'
+        $script:Exiting = $true
         $script:Timer.Stop()
+        try { $script:BgTimer.Stop() } catch { }
+        try { if ($script:UI) { $script:UI.LogTimer.Stop(); $script:UI.Form.Close() } } catch { }
+        Save-Config
+        try { $script:MicStateTimer.Stop() } catch { }
+        try { if ($script:UpdateTimer) { $script:UpdateTimer.Stop() } } catch { }
         Apply-ProfileState -TargetProfileName ''
+        try { [PushToTalk]::Shutdown() } catch { }
         $script:Tray.Visible = $false
         $script:Tray.Dispose()
         [System.Windows.Forms.Application]::Exit()
     })
 
     [void]$script:Menu.Items.Add($miPause)
-    [void]$script:Menu.Items.Add($miStartup)
-    [void]$script:Menu.Items.Add($miLogs)
+    [void]$script:Menu.Items.Add($miSettings)
     [void]$script:Menu.Items.Add('-')
     [void]$script:Menu.Items.Add($miExit)
+
+    if ($script:UI -and -not $script:UI.Form.IsDisposed -and $script:UI.Form.Visible) { Refresh-ProfileList }
 }
+
+# =====================================================================================================
+#  MANAGER WINDOW
+#  Every control lives in $script:UI, because WinForms event handlers run after the building function
+#  has returned and can only reach script-scope variables.
+# =====================================================================================================
+$script:UI = $null
+$script:DeviceCache = $null       # last controller scan (array of device objects)
+$script:Exiting = $false
+
+$script:Theme = @{
+    Header    = [System.Drawing.Color]::FromArgb(22, 28, 40)
+    HeaderSub = [System.Drawing.Color]::FromArgb(150, 160, 178)
+    Accent    = [System.Drawing.Color]::FromArgb(0, 120, 215)
+    AccentBg  = [System.Drawing.Color]::FromArgb(226, 238, 252)
+    Ok        = [System.Drawing.Color]::FromArgb(30, 150, 85)
+    Warn      = [System.Drawing.Color]::FromArgb(214, 140, 20)
+    Bad       = [System.Drawing.Color]::FromArgb(196, 48, 58)
+    Muted     = [System.Drawing.Color]::FromArgb(115, 122, 135)
+    Page      = [System.Drawing.Color]::FromArgb(246, 247, 249)
+}
+
+function UiPt([int]$X, [int]$Y) { return New-Object System.Drawing.Point($X, $Y) }
+function UiSz([int]$W, [int]$H) { return New-Object System.Drawing.Size($W, $H) }
+
+function New-UiLabel([string]$Text, [int]$X, [int]$Y, [int]$W, [int]$H = 20, [string]$Anchor = 'Top,Left') {
+    $l = New-Object System.Windows.Forms.Label
+    $l.Text = $Text; $l.Location = UiPt $X $Y; $l.Size = UiSz $W $H; $l.Anchor = $Anchor; $l.AutoSize = $false
+    return $l
+}
+
+function New-UiButton([string]$Text, [int]$X, [int]$Y, [int]$W = 110, [int]$H = 30, [string]$Anchor = 'Top,Left', [bool]$Primary = $false) {
+    $b = New-Object System.Windows.Forms.Button
+    $b.Text = $Text; $b.Location = UiPt $X $Y; $b.Size = UiSz $W $H; $b.Anchor = $Anchor
+    if ($Primary) {
+        $b.FlatStyle = 'Flat'
+        $b.FlatAppearance.BorderSize = 0
+        $b.BackColor = $script:Theme.Accent
+        $b.ForeColor = [System.Drawing.Color]::White
+    }
+    return $b
+}
+
+function New-UiListView([int]$X, [int]$Y, [int]$W, [int]$H, [object[]]$Columns, [bool]$CheckBoxes = $false, [string]$Anchor = 'Top,Bottom,Left,Right') {
+    $lv = New-Object System.Windows.Forms.ListView
+    $lv.View = 'Details'; $lv.FullRowSelect = $true; $lv.HideSelection = $false; $lv.GridLines = $false
+    $lv.CheckBoxes = $CheckBoxes; $lv.Location = UiPt $X $Y; $lv.Size = UiSz $W $H; $lv.Anchor = $Anchor
+    for ($i = 0; $i -lt $Columns.Count; $i += 2) { [void]$lv.Columns.Add([string]$Columns[$i], [int]$Columns[$i + 1]) }
+    try { $lv.GetType().GetProperty('DoubleBuffered', [System.Reflection.BindingFlags]'Instance,NonPublic').SetValue($lv, $true, $null) } catch { }
+    return $lv
+}
+
+# Inline "working" indicator: a marquee bar + text placed inside a page (in addition to the window status bar)
+function New-UiScanIndicator([System.Windows.Forms.Control]$Parent, [int]$X, [int]$Y, [string]$Anchor = 'Bottom,Left') {
+    $bar = New-Object System.Windows.Forms.ProgressBar
+    $bar.Style = 'Marquee'; $bar.MarqueeAnimationSpeed = 25
+    $bar.Location = UiPt $X ($Y + 3); $bar.Size = UiSz 160 14; $bar.Anchor = $Anchor; $bar.Visible = $false
+    $lbl = New-UiLabel '' ($X + 168) $Y 420 20 $Anchor
+    $lbl.ForeColor = $script:Theme.Muted
+    $Parent.Controls.Add($bar); $Parent.Controls.Add($lbl)
+    return @{ Bar = $bar; Label = $lbl }
+}
+
+function Set-ScanIndicators([bool]$On, [string]$Text = '') {
+    if (-not $script:UI) { return }
+    foreach ($ind in @($script:UI.CtlScan, $script:UI.DevScan)) {
+        if (-not $ind) { continue }
+        $ind.Bar.Visible = $On
+        $ind.Label.Text = $Text
+    }
+}
+
+# ---------- Data helpers ----------
+function Get-SelectedProfile {
+    if (-not $script:UI) { return $null }
+    $i = $script:UI.ProfileList.SelectedIndex
+    if ($i -lt 0 -or $i -ge $script:Profiles.Count) { return $null }
+    return $script:Profiles[$i]
+}
+
+function Get-DeviceUsers([string]$InstanceId) {
+    return @($script:Profiles | Where-Object { @($_.DeviceIds) -contains $InstanceId } | ForEach-Object { $_.Name }) -join ', '
+}
+
+function Get-ProfileSubtitle($ProfileObj) {
+    $parts = @("$(@($ProfileObj.DeviceIds).Count) controller(s)", "$(@($ProfileObj.TriggerExes).Count) trigger(s)")
+    $mic = Get-PttProfileSummary $ProfileObj
+    if ($mic -ne 'Global') { $parts += "Mic: $mic" }
+    if ($ProfileObj.EnforceDeviceOrder) { $parts += 'ordered' }
+    return ($parts -join '  |  ')
+}
+
+# Starts a controller scan; results go to the Controllers page and the Devices tab
+function Request-DeviceScan([bool]$All = $false) {
+    if ($script:UI.ScanRunning) { return }
+    $script:UI.ScanRunning = $true
+    $script:UI.ScanWasAll = $All
+    Set-ScanIndicators $true 'Looking for USB game controllers... this can take a few seconds.'
+    Start-DeviceScan -All $All -OnDone {
+        param($result, $err)
+        $script:UI.ScanRunning = $false
+        $script:DeviceCache = @($result | Where-Object { $_ -and $_.InstanceId })
+        $msg = "Found $($script:DeviceCache.Count) device(s) at $(Get-Date -Format 'HH:mm:ss')."
+        if ($err) { $msg += " (Some details could not be read: $err)" }
+        Set-ScanIndicators $false $msg
+        Fill-ControllerList
+        Fill-DeviceList
+    }
+}
+
+# ---------- Header ----------
+function Update-ManagerHeader {
+    $ui = $script:UI
+    if (-not $ui -or $ui.Form.IsDisposed) { return }
+    if ($script:IsPaused) {
+        $ui.ProfilePill.Text = 'POLLER PAUSED'; $ui.ProfilePill.BackColor = $script:Theme.Warn
+    } elseif ($script:ManualOverrideName) {
+        $ui.ProfilePill.Text = "MANUAL: $($script:ManualOverrideName)"; $ui.ProfilePill.BackColor = $script:Theme.Accent
+    } elseif ($script:ActiveProfileName) {
+        $ui.ProfilePill.Text = "ACTIVE: $($script:ActiveProfileName)"; $ui.ProfilePill.BackColor = $script:Theme.Ok
+    } else {
+        $ui.ProfilePill.Text = 'IDLE'; $ui.ProfilePill.BackColor = $script:Theme.Muted
+    }
+    if (-not $script:PttActive) {
+        $ui.MicPill.Text = 'MIC HOTKEYS OFF'; $ui.MicPill.BackColor = $script:Theme.Muted
+    } elseif ([PushToTalk]::IsMicOpen) {
+        $ui.MicPill.Text = 'MIC LIVE'; $ui.MicPill.BackColor = $script:Theme.Bad
+    } else {
+        $ui.MicPill.Text = 'MIC MUTED'; $ui.MicPill.BackColor = $script:Theme.Ok
+    }
+    $ui.BtnPause.Text = if ($script:IsPaused) { 'Resume poller' } else { 'Pause poller' }
+    $ui.StatusRight.Text = "Polling every $([int]($script:PollMs / 1000)) s  |  v$($script:AppVersion)"
+    $ui.ProfileList.Invalidate()
+    if ($ui.ProfileManual) {
+        $p = Get-SelectedProfile
+        $ui.ProfileManual.Text = if ($p -and $script:ManualOverrideName -eq $p.Name) { 'Release manual override' } else { 'Activate now (manual)' }
+    }
+    Update-MicTab
+}
+
+# ---------- Profiles list ----------
+function Refresh-ProfileList($SelectProfile = $null) {
+    $ui = $script:UI
+    if (-not $ui) { return }
+    $current = if ($SelectProfile) { $SelectProfile } else { Get-SelectedProfile }
+    $ui.SuppressSelect = $true
+    try {
+        $ui.ProfileList.BeginUpdate()
+        $ui.ProfileList.Items.Clear()
+        foreach ($p in $script:Profiles) { [void]$ui.ProfileList.Items.Add($p.Name) }
+        $ui.ProfileList.EndUpdate()
+        $idx = if ($current) { $script:Profiles.IndexOf($current) } else { -1 }
+        if ($idx -lt 0 -and $script:Profiles.Count -gt 0) { $idx = 0 }
+        $ui.ProfileList.SelectedIndex = $idx
+    } finally { $ui.SuppressSelect = $false }
+    if ((Get-SelectedProfile) -ne $ui.EditorProfile) { Load-ProfileEditor }
+    Fill-MicProfileList
+}
+
+function Load-ProfileEditor {
+    $ui = $script:UI
+    $p = Get-SelectedProfile
+    $ui.EditorProfile = $p
+    $has = [bool]$p
+    $ui.ProfileTabs.Enabled = $has
+    foreach ($b in @($ui.BtnDup, $ui.BtnRename, $ui.BtnDelete, $ui.BtnUp, $ui.BtnDown, $ui.ProfileManual)) { $b.Enabled = $has }
+    if (-not $has) {
+        $ui.ProfileTitle.Text = 'No profiles yet - click New to create one'
+        $ui.ProfileSub.Text = 'A profile is a set of controllers, programs, audio devices and options that switch on together when a game starts.'
+        $ui.CtlList.Items.Clear()
+        foreach ($lb in @($ui.TrigList, $ui.SecList, $ui.CloseList)) { $lb.Items.Clear() }
+        return
+    }
+    $ui.ProfileTitle.Text = $p.Name
+    $ui.ProfileSub.Text = Get-ProfileSubtitle $p
+    $ui.ProfileManual.Text = if ($script:ManualOverrideName -eq $p.Name) { 'Release manual override' } else { 'Activate now (manual)' }
+
+    # Controllers
+    $ui.CtlEnforce.Checked = [bool]$p.EnforceDeviceOrder
+    $ui.CtlDelay.Value = [Math]::Max(100, [Math]::Min(5000, [int]$p.DeviceOrderDelayMs))
+    $ui.CtlDirty = $false
+    Fill-ControllerList -FromProfile
+
+    # Triggers & apps
+    Fill-PathList $ui.TrigList $p.TriggerExes
+    Fill-PathList $ui.SecList $p.SecondaryExes
+    Fill-PathList $ui.CloseList $p.Perf.CloseApps
+    $ui.CloseRestart.Checked = [bool]$p.Perf.RestartClosedApps
+
+    # Audio & mic
+    Fill-ProfileAudio
+    $ui.MicSummary.Text = "Mic hotkeys for this profile: $(Get-PttProfileSummary $p)"
+
+    # Performance
+    Fill-PowerPlanCombo $ui.PerfPlan $p.Perf.PowerPlan $p.Perf.PowerPlanName
+    $ui.PerfUsb.Checked   = [bool]$p.Perf.UsbSuspendOff
+    $ui.PerfMouse.Checked = [bool]$p.Perf.MouseAccelOff
+    $ui.PerfDns.Checked   = [bool]$p.Perf.FlushDns
+    $ui.PerfPrio.SelectedIndex = [Math]::Max(0, [array]::IndexOf($script:PriorityChoices, [string]$p.Perf.TriggerPriority))
+}
+
+function Fill-PathList($ListBox, $Paths) {
+    $ListBox.Items.Clear()
+    foreach ($x in @($Paths)) { if ($x) { [void]$ListBox.Items.Add([string]$x) } }
+}
+
+# ---------- Controllers page ----------
+function Get-CheckedControllerOrder {
+    $ids = @()
+    foreach ($it in $script:UI.CtlList.Items) { if ($it.Checked) { $ids += [string]$it.Tag } }
+    return $ids
+}
+
+function Update-ControllerOrderNumbers {
+    $n = 0
+    foreach ($it in $script:UI.CtlList.Items) {
+        if ($it.Checked) { $n++; $it.SubItems[0].Text = [string]$n } else { $it.SubItems[0].Text = '' }
+    }
+}
+
+function Fill-ControllerList([switch]$FromProfile) {
+    $ui = $script:UI
+    if (-not $ui) { return }
+    $p = $ui.EditorProfile
+    $lv = $ui.CtlList
+    # Keep unsaved ticks/order when the list is only being refreshed by a new scan
+    $order = if (-not $FromProfile -and $ui.CtlDirty) { @(Get-CheckedControllerOrder) } elseif ($p) { @($p.DeviceIds) } else { @() }
+    $ui.SuppressCheck = $true
+    $lv.BeginUpdate()
+    try {
+        $lv.Items.Clear()
+        if (-not $p) { return }
+        $byId = @{}
+        foreach ($d in @($script:DeviceCache)) { if ($d) { $byId[[string]$d.InstanceId] = $d } }
+        $added = @{}
+        $rows = @()
+        foreach ($id in $order) { if ($id -and -not $added.ContainsKey($id)) { $rows += ,@($id, $true); $added[$id] = $true } }
+        foreach ($d in @($script:DeviceCache)) {
+            if (-not $d) { continue }
+            $id = [string]$d.InstanceId
+            if ($added.ContainsKey($id)) { continue }
+            if (-not $ui.CtlAllHid.Checked -and -not $d.IsGameController) { continue }
+            $rows += ,@($id, $false); $added[$id] = $true
+        }
+        foreach ($r in $rows) {
+            $id = $r[0]
+            $d = $byId[$id]
+            $name = if ($d) { [string]$d.ActualProductName } else { '(not connected)' }
+            $status = if ($d) { [string]$d.Status } elseif ($null -eq $script:DeviceCache) { '(scanning...)' } else { 'Not connected' }
+            $vp = if ($d -and $d.VidPid) { ([string]$d.VidPid) -replace '&', ' ' } elseif ($id -match 'VID_[0-9A-F]{4}&PID_[0-9A-F]{4}') { $Matches[0] -replace '&', ' ' } else { '' }
+            $it = New-Object System.Windows.Forms.ListViewItem('')
+            [void]$it.SubItems.Add($name)
+            [void]$it.SubItems.Add($status)
+            [void]$it.SubItems.Add($vp)
+            [void]$it.SubItems.Add($id)
+            $it.Tag = $id
+            $it.UseItemStyleForSubItems = $false
+            if ($status -eq 'Enabled') { $it.SubItems[2].ForeColor = $script:Theme.Ok }
+            elseif ($status -eq 'Disabled') { $it.SubItems[2].ForeColor = $script:Theme.Muted }
+            else { $it.SubItems[2].ForeColor = $script:Theme.Warn }
+            [void]$lv.Items.Add($it)
+            $it.Checked = [bool]$r[1]
+        }
+        Update-ControllerOrderNumbers
+    } finally {
+        $lv.EndUpdate()
+        $ui.SuppressCheck = $false
+    }
+}
+
+function Move-ControllerItem([int]$Delta) {
+    $lv = $script:UI.CtlList
+    if ($lv.SelectedIndices.Count -eq 0) { return }
+    $i = $lv.SelectedIndices[0]
+    $j = $i + $Delta
+    if ($j -lt 0 -or $j -ge $lv.Items.Count) { return }
+    $script:UI.SuppressCheck = $true
+    try {
+        $it = $lv.Items[$i]
+        $chk = $it.Checked
+        $lv.Items.RemoveAt($i)
+        $lv.Items.Insert($j, $it)
+        $it.Checked = $chk
+        $it.Selected = $true
+        $it.Focused = $true
+        $it.EnsureVisible()
+    } finally { $script:UI.SuppressCheck = $false }
+    $script:UI.CtlDirty = $true
+    Update-ControllerOrderNumbers
+}
+
+function Save-ControllerPage {
+    $ui = $script:UI
+    $p = $ui.EditorProfile
+    if (-not $p) { return }
+    $p.DeviceIds = @(Get-CheckedControllerOrder)
+    $p.EnforceDeviceOrder = $ui.CtlEnforce.Checked
+    $p.DeviceOrderDelayMs = [int]$ui.CtlDelay.Value
+    $ui.CtlDirty = $false
+    Save-Config
+    Write-Log "Updated '$($p.Name)': $(@($p.DeviceIds).Count) controller(s), ordered: $($p.EnforceDeviceOrder)."
+    if ($script:ActiveProfileName -eq $p.Name) {
+        Set-Busy "Applying controllers for '$($p.Name)'..."
+        try { Apply-ProfileState -TargetProfileName $p.Name -ForceReapply $true } finally { Clear-Busy 'Controllers saved and applied.' }
+    } else {
+        Rebuild-ContextMenu
+        Clear-Busy 'Controllers saved.'
+    }
+    $ui.ProfileSub.Text = Get-ProfileSubtitle $p
+    Fill-DeviceList
+}
+
+# ---------- Devices tab ----------
+function Fill-DeviceList {
+    $ui = $script:UI
+    if (-not $ui) { return }
+    $lv = $ui.DevList
+    $lv.BeginUpdate()
+    try {
+        $lv.Items.Clear()
+        foreach ($d in @($script:DeviceCache)) {
+            if (-not $d) { continue }
+            if (-not $ui.DevAllHid.Checked -and -not $d.IsGameController) { continue }
+            $it = New-Object System.Windows.Forms.ListViewItem([string]$d.ActualProductName)
+            [void]$it.SubItems.Add([string]$d.Status)
+            [void]$it.SubItems.Add((([string]$d.VidPid) -replace '&', ' '))
+            [void]$it.SubItems.Add($(if ($d.IsGameController) { 'Game controller' } else { 'HID device' }))
+            [void]$it.SubItems.Add((Get-DeviceUsers ([string]$d.InstanceId)))
+            [void]$it.SubItems.Add([string]$d.InstanceId)
+            $it.Tag = [string]$d.InstanceId
+            $it.UseItemStyleForSubItems = $false
+            $it.SubItems[1].ForeColor = if ($d.Status -eq 'Enabled') { $script:Theme.Ok } elseif ($d.Status -eq 'Disabled') { $script:Theme.Muted } else { $script:Theme.Warn }
+            [void]$lv.Items.Add($it)
+        }
+    } finally { $lv.EndUpdate() }
+    $ui.DevCount.Text = if ($null -eq $script:DeviceCache) { 'Not scanned yet' } else { "$($lv.Items.Count) device(s) shown" }
+}
+
+function Set-SelectedDevicesState([bool]$Enable) {
+    $lv = $script:UI.DevList
+    $ids = @($lv.SelectedItems | ForEach-Object { [string]$_.Tag })
+    if ($ids.Count -eq 0) { return }
+    Set-Busy "$(if ($Enable) { 'Enabling' } else { 'Disabling' }) $($ids.Count) device(s)..."
+    try {
+        foreach ($id in $ids) {
+            if ($Enable) { Enable-PnpDevice -InstanceId $id -Confirm:$false -ErrorAction SilentlyContinue }
+            else { Disable-PnpDevice -InstanceId $id -Confirm:$false -ErrorAction SilentlyContinue }
+            Write-Log "Manually $(if ($Enable) { 'enabled' } else { 'disabled' }) $id."
+            [System.Windows.Forms.Application]::DoEvents()
+        }
+    } finally { Clear-Busy 'Done. Rescanning...' }
+    Request-DeviceScan $script:UI.DevAllHid.Checked
+}
+
+# ---------- Audio ----------
+function Fill-ProfileAudio {
+    $ui = $script:UI
+    $p = $ui.EditorProfile
+    $outs = @([AudioSwitcher]::GetEndpoints($false))
+    $ins  = @([AudioSwitcher]::GetEndpoints($true))
+    $ui.PAudOut.Items.Clear(); $ui.PAudIn.Items.Clear()
+    $ui.PAudOutIds = Initialize-AudioCombo $ui.PAudOut $outs '(Use main default)' $p.AudioOutputId $p.AudioOutputName
+    $ui.PAudInIds  = Initialize-AudioCombo $ui.PAudIn $ins '(Use main default)' $p.AudioInputId $p.AudioInputName
+}
+
+function Fill-MainAudio {
+    $ui = $script:UI
+    $outs = @([AudioSwitcher]::GetEndpoints($false))
+    $ins  = @([AudioSwitcher]::GetEndpoints($true))
+    $ui.MAudOut.Items.Clear(); $ui.MAudIn.Items.Clear()
+    $ui.MAudOutIds = Initialize-AudioCombo $ui.MAudOut $outs "(Don't change)" $script:DefaultAudio.OutputId $script:DefaultAudio.OutputName
+    $ui.MAudInIds  = Initialize-AudioCombo $ui.MAudIn $ins "(Don't change)" $script:DefaultAudio.InputId $script:DefaultAudio.InputName
+    $lv = $ui.AudList
+    $lv.BeginUpdate()
+    $lv.Items.Clear()
+    foreach ($pair in @(@('Output', $outs), @('Input', $ins))) {
+        foreach ($ep in @($pair[1])) {
+            $users = @($script:Profiles | Where-Object { $_.AudioOutputId -eq $ep.Id -or $_.AudioInputId -eq $ep.Id } | ForEach-Object { $_.Name })
+            if ($script:DefaultAudio.OutputId -eq $ep.Id -or $script:DefaultAudio.InputId -eq $ep.Id) { $users = @('(main default)') + $users }
+            $mic = @($script:GlobalPtt.Inputs | Where-Object { $_.Id -eq $ep.Id }).Count -gt 0
+            $it = New-Object System.Windows.Forms.ListViewItem([string]$pair[0])
+            [void]$it.SubItems.Add([string]$ep.Name)
+            [void]$it.SubItems.Add(($users -join ', '))
+            [void]$it.SubItems.Add($(if ($mic) { 'Global mic hotkeys' } else { '' }))
+            [void]$lv.Items.Add($it)
+        }
+    }
+    $lv.EndUpdate()
+}
+
+function Get-ComboAudioChoice($Combo, $Ids) {
+    $i = $Combo.SelectedIndex
+    $id = if ($i -ge 0) { [string]$Ids[$i] } else { '' }
+    $name = if ($id) { ([string]$Combo.Items[$i]) -replace '\s\(Not connected\)$', '' } else { '' }
+    return @{ Id = $id; Name = $name }
+}
+
+# ---------- Performance ----------
+function Fill-PowerPlanCombo($Combo, [string]$CurrentGuid, [string]$CurrentName) {
+    $Combo.Items.Clear()
+    $ids = [System.Collections.ArrayList]::new()
+    [void]$Combo.Items.Add("(Don't change)"); [void]$ids.Add('')
+    $plans = $script:UI.PlanCache
+    if ($null -eq $plans) { $plans = @(Get-PowerPlans); $script:UI.PlanCache = $plans }
+    foreach ($pl in $plans) {
+        [void]$Combo.Items.Add("$($pl.Name)$(if ($pl.Active) { '  (current)' })"); [void]$ids.Add($pl.Guid)
+    }
+    $sel = 0
+    if ($CurrentGuid) {
+        $sel = $ids.IndexOf($CurrentGuid.ToLowerInvariant())
+        if ($sel -lt 0) { [void]$Combo.Items.Add("$CurrentName (missing)"); [void]$ids.Add($CurrentGuid); $sel = $ids.Count - 1 }
+    }
+    $Combo.SelectedIndex = $sel
+    $script:UI.PlanIds = $ids
+}
+
+# ---------- Mic tab ----------
+function Fill-MicProfileList {
+    $ui = $script:UI
+    if (-not $ui -or -not $ui.MicList) { return }
+    $ui.MicList.BeginUpdate()
+    $ui.MicList.Items.Clear()
+    foreach ($p in $script:Profiles) {
+        $it = New-Object System.Windows.Forms.ListViewItem([string]$p.Name)
+        [void]$it.SubItems.Add((Get-PttProfileSummary $p))
+        $it.Tag = $p
+        [void]$ui.MicList.Items.Add($it)
+    }
+    $ui.MicList.EndUpdate()
+}
+
+function Update-MicTab {
+    $ui = $script:UI
+    if (-not $ui -or -not $ui.MicBig) { return }
+    if (-not $script:PttActive) {
+        $ui.MicBig.Text = 'OFF'; $ui.MicBig.ForeColor = $script:Theme.Muted
+    } elseif ([PushToTalk]::IsMicOpen) {
+        $ui.MicBig.Text = 'LIVE'; $ui.MicBig.ForeColor = $script:Theme.Bad
+    } else {
+        $ui.MicBig.Text = 'MUTED'; $ui.MicBig.ForeColor = $script:Theme.Ok
+    }
+    $g = $script:GlobalPtt
+    $ui.MicStatus.Text = "Now: $($script:PttStatus)`nGlobal: $(if ($g.Enabled) { 'on' } else { 'off' }) - $(Get-PttHotkeyModeText $g.HotkeyMode), $(@($g.Inputs).Count) input(s), $(@($g.Hotkeys).Count) hotkey(s): $((@($g.Hotkeys) | ForEach-Object { Get-PttHotkeyText $_ }) -join ', ')"
+    $ui.MicSuspend.Checked = $script:PttSuspended
+}
+
+# ---------- Tweaks tab ----------
+function Refresh-TweakList {
+    $ui = $script:UI
+    Set-Busy 'Reading tweak status...'
+    try {
+        $ui.TweakList.BeginUpdate()
+        $ui.TweakList.Items.Clear()
+        foreach ($def in $script:TweakDefs) {
+            $status = Get-TweakStatus $def
+            $it = New-Object System.Windows.Forms.ListViewItem([string]$def.Name)
+            [void]$it.SubItems.Add([string]$def.Category)
+            [void]$it.SubItems.Add($status)
+            [void]$it.SubItems.Add($(if ($def.Restart) { $def.Restart } else { 'No' }))
+            [void]$it.SubItems.Add($(if ($script:TweakBackups.ContainsKey($def.Id)) { 'Yes' } else { '' }))
+            $it.Tag = $def
+            $it.UseItemStyleForSubItems = $false
+            $it.SubItems[2].ForeColor = switch ($status) { 'Applied' { $script:Theme.Ok } 'Partly applied' { $script:Theme.Warn } 'Not applied' { $script:Theme.Muted } default { $script:Theme.Bad } }
+            [void]$ui.TweakList.Items.Add($it)
+            [System.Windows.Forms.Application]::DoEvents()
+        }
+        $ui.TweakList.EndUpdate()
+    } finally { Clear-Busy 'Tweak status updated.' }
+}
+
+function Invoke-CheckedTweaks([bool]$Apply) {
+    $ui = $script:UI
+    $defs = @($ui.TweakList.CheckedItems | ForEach-Object { $_.Tag })
+    if ($defs.Count -eq 0) {
+        [void][System.Windows.Forms.MessageBox]::Show('Tick the tweaks you want to change first.', $script:AppName)
+        return
+    }
+    $verb = if ($Apply) { 'Apply' } else { 'Revert' }
+    $ans = [System.Windows.Forms.MessageBox]::Show(
+        "$verb these system-wide tweaks?`n`n- $((($defs | ForEach-Object { $_.Name }) -join "`n- "))",
+        "$($script:AppName) - Tweaks", [System.Windows.Forms.MessageBoxButtons]::YesNo, [System.Windows.Forms.MessageBoxIcon]::Question)
+    if ($ans -ne [System.Windows.Forms.DialogResult]::Yes) { return }
+    $errors = @()
+    $restart = @()
+    Set-Busy "$verb tweaks..."
+    try {
+        foreach ($def in $defs) {
+            try {
+                if ($Apply) { Invoke-TweakApply $def } else { Invoke-TweakRevert $def }
+                if ($def.Restart) { $restart += "$($def.Name) ($($def.Restart))" }
+            } catch {
+                $errors += "$($def.Name): $($_.Exception.Message)"
+                Write-Log "Tweak '$($def.Id)' $verb failed: $($_.Exception.Message)"
+            }
+            [System.Windows.Forms.Application]::DoEvents()
+        }
+    } finally { Clear-Busy "$verb finished." }
+    Refresh-TweakList
+    $ui.PlanCache = $null   # the Ultimate Performance tweak may have added a plan
+    if ($ui.EditorProfile) { Fill-PowerPlanCombo $ui.PerfPlan $ui.EditorProfile.Perf.PowerPlan $ui.EditorProfile.Perf.PowerPlanName }
+    $msg = "$verb finished."
+    if ($restart.Count -gt 0) { $msg += "`n`nThese take full effect after a sign-out or restart:`n- $($restart -join "`n- ")" }
+    if ($errors.Count -gt 0) { $msg += "`n`nProblems:`n- $($errors -join "`n- ")" }
+    [void][System.Windows.Forms.MessageBox]::Show($msg, "$($script:AppName) - Tweaks")
+}
+
+# ---------- Log tab ----------
+function Refresh-LogView {
+    $ui = $script:UI
+    if (-not $ui -or -not $ui.LogBox) { return }
+    $text = ''
+    if (Test-Path -LiteralPath $script:LogPath) {
+        try { $text = (Get-Content -LiteralPath $script:LogPath -Tail 500 -ErrorAction Stop) -join "`r`n" } catch { $text = "Couldn't read the log: $($_.Exception.Message)" }
+    } else { $text = '(The log is empty.)' }
+    if ($ui.LogBox.Text -ne $text) {
+        $ui.LogBox.Text = $text
+        $ui.LogBox.SelectionStart = $ui.LogBox.TextLength
+        $ui.LogBox.ScrollToCaret()
+    }
+}
+
+# ---------- Running-process picker (for triggers and apps to close) ----------
+function Show-ProcessPicker([string]$Title) {
+    Set-Busy 'Listing running programs...'
+    $rows = @()
+    try {
+        $seen = @{}
+        foreach ($proc in [System.Diagnostics.Process]::GetProcesses()) {
+            try {
+                if ($proc.Id -le 4 -or $seen.ContainsKey($proc.ProcessName)) { continue }
+                $path = $null
+                try { $path = $proc.MainModule.FileName } catch { }
+                if (-not $path -or $path -like "$env:SystemRoot\*") { continue }
+                $seen[$proc.ProcessName] = $true
+                $rows += [pscustomobject]@{ Name = $proc.ProcessName; Title = [string]$proc.MainWindowTitle; Path = $path }
+            } catch { } finally { $proc.Dispose() }
+        }
+    } finally { Clear-Busy }
+    $rows = @($rows | Sort-Object @{ Expression = { if ($_.Title) { 0 } else { 1 } } }, Name)
+
+    $f = New-Object System.Windows.Forms.Form
+    $f.Text = $Title
+    $f.Size = UiSz 760 520
+    $f.StartPosition = 'CenterParent'
+    $f.MinimizeBox = $false
+    $f.ShowInTaskbar = $false
+    $f.Font = $script:UI.Font
+    $lbl = New-UiLabel 'Programs with a window are listed first. Tick one or more, then click Add.' 12 12 720
+    $txt = New-Object System.Windows.Forms.TextBox
+    $txt.Location = UiPt 12 36; $txt.Size = UiSz 720 24; $txt.Anchor = 'Top,Left,Right'
+    $lv = New-UiListView 12 66 720 360 @('Program', 160, 'Window title', 220, 'Path', 320) $true
+    $ok = New-UiButton 'Add' 532 438 100 30 'Bottom,Right' $true
+    $ok.DialogResult = [System.Windows.Forms.DialogResult]::OK
+    $cancel = New-UiButton 'Cancel' 640 438 92 30 'Bottom,Right'
+    $cancel.DialogResult = [System.Windows.Forms.DialogResult]::Cancel
+    $f.AcceptButton = $ok; $f.CancelButton = $cancel
+    $f.Controls.AddRange(@($lbl, $txt, $lv, $ok, $cancel))
+
+    $fill = {
+        $lv.BeginUpdate(); $lv.Items.Clear()
+        foreach ($r in $rows) {
+            if ($txt.Text -and ("$($r.Name) $($r.Title) $($r.Path)" -notlike "*$($txt.Text)*")) { continue }
+            $it = New-Object System.Windows.Forms.ListViewItem([string]$r.Name)
+            [void]$it.SubItems.Add([string]$r.Title); [void]$it.SubItems.Add([string]$r.Path)
+            $it.Tag = $r.Path
+            [void]$lv.Items.Add($it)
+        }
+        $lv.EndUpdate()
+    }
+    & $fill
+    $txt.Add_TextChanged({ & $fill })
+    $picked = @()
+    if ($f.ShowDialog($script:UI.Form) -eq [System.Windows.Forms.DialogResult]::OK) {
+        $picked = @($lv.CheckedItems | ForEach-Object { [string]$_.Tag })
+        if ($picked.Count -eq 0 -and $lv.SelectedItems.Count -gt 0) { $picked = @([string]$lv.SelectedItems[0].Tag) }
+    }
+    $f.Dispose()
+    return $picked
+}
+
+# Adds paths to one of a profile's lists (TriggerExes / SecondaryExes / Perf.CloseApps) and saves
+function Add-ProfilePaths([string]$Which, [string[]]$Paths) {
+    $p = $script:UI.EditorProfile
+    if (-not $p -or -not $Paths -or $Paths.Count -eq 0) { return }
+    $current = switch ($Which) { 'Trig' { @($p.TriggerExes) } 'Sec' { @($p.SecondaryExes) } 'Close' { @($p.Perf.CloseApps) } }
+    $set = [System.Collections.Generic.List[string]]::new()
+    foreach ($x in $current) { if ($x -and -not ($set -contains $x)) { $set.Add([string]$x) } }
+    foreach ($x in $Paths) { if ($x -and -not ($set -contains $x)) { $set.Add([string]$x) } }
+    switch ($Which) {
+        'Trig'  { $p.TriggerExes = @($set); Fill-PathList $script:UI.TrigList $p.TriggerExes }
+        'Sec'   { $p.SecondaryExes = @($set); Fill-PathList $script:UI.SecList $p.SecondaryExes }
+        'Close' { $p.Perf.CloseApps = @($set); Fill-PathList $script:UI.CloseList $p.Perf.CloseApps }
+    }
+    Save-Config
+    Rebuild-ContextMenu
+    $script:UI.ProfileSub.Text = Get-ProfileSubtitle $p
+    Write-Log "Updated '$($p.Name)' ($Which): $($Paths -join ', ')."
+}
+
+function Remove-ProfilePaths([string]$Which, $ListBox) {
+    $p = $script:UI.EditorProfile
+    if (-not $p -or $ListBox.SelectedItems.Count -eq 0) { return }
+    $remove = @($ListBox.SelectedItems | ForEach-Object { [string]$_ })
+    switch ($Which) {
+        'Trig'  { $p.TriggerExes = @($p.TriggerExes | Where-Object { $remove -notcontains $_ }); Fill-PathList $ListBox $p.TriggerExes }
+        'Sec'   { $p.SecondaryExes = @($p.SecondaryExes | Where-Object { $remove -notcontains $_ }); Fill-PathList $ListBox $p.SecondaryExes }
+        'Close' { $p.Perf.CloseApps = @($p.Perf.CloseApps | Where-Object { $remove -notcontains $_ }); Fill-PathList $ListBox $p.Perf.CloseApps }
+    }
+    Save-Config
+    Rebuild-ContextMenu
+    $script:UI.ProfileSub.Text = Get-ProfileSubtitle $p
+}
+
+# One column of the Triggers & Apps page: group box, list, and buttons
+function New-PathGroup([string]$Title, [string]$Hint, [string]$Which) {
+    $gb = New-Object System.Windows.Forms.GroupBox
+    $gb.Text = $Title; $gb.Dock = 'Fill'; $gb.Padding = New-Object System.Windows.Forms.Padding(8)
+    $hint = New-Object System.Windows.Forms.Label
+    $hint.Text = $Hint; $hint.Dock = 'Top'; $hint.Height = 36; $hint.ForeColor = $script:Theme.Muted
+    $lb = New-Object System.Windows.Forms.ListBox
+    $lb.Dock = 'Fill'; $lb.SelectionMode = 'MultiExtended'; $lb.HorizontalScrollbar = $true; $lb.IntegralHeight = $false
+    $flow = New-Object System.Windows.Forms.FlowLayoutPanel
+    $flow.Dock = 'Bottom'; $flow.Height = 76; $flow.Padding = New-Object System.Windows.Forms.Padding(0, 6, 0, 0)
+    $bFile = New-UiButton 'Add .exe...' 0 0 96 28
+    $bRun = New-UiButton 'Add running...' 0 0 104 28
+    $bRem = New-UiButton 'Remove' 0 0 76 28
+    $bFile.Tag = $Which; $bRun.Tag = $Which; $bRem.Tag = $Which
+    $flow.Controls.AddRange(@($bFile, $bRun, $bRem))
+    $gb.Controls.Add($lb); $gb.Controls.Add($flow); $gb.Controls.Add($hint)
+    $lb.BringToFront()
+
+    $bFile.Add_Click({
+        param($s, $e)
+        $files = Select-MultipleExes 'Select program(s)'
+        if ($files.Count -gt 0) { Add-ProfilePaths ([string]$s.Tag) $files }
+    })
+    $bRun.Add_Click({
+        param($s, $e)
+        $files = Show-ProcessPicker 'Add a running program'
+        if ($files.Count -gt 0) { Add-ProfilePaths ([string]$s.Tag) $files }
+    })
+    $bRem.Add_Click({
+        param($s, $e)
+        $lb = switch ([string]$s.Tag) { 'Trig' { $script:UI.TrigList } 'Sec' { $script:UI.SecList } 'Close' { $script:UI.CloseList } }
+        Remove-ProfilePaths ([string]$s.Tag) $lb
+    })
+    return @{ Group = $gb; List = $lb; Flow = $flow }
+}
+
+# ---------- Window construction ----------
+function Initialize-ManagerWindow {
+    $ui = @{}
+    $script:UI = $ui
+    $ui.Font      = New-Object System.Drawing.Font('Segoe UI', 9)
+    $ui.FontBold  = New-Object System.Drawing.Font('Segoe UI Semibold', 9.75)
+    $ui.FontSmall = New-Object System.Drawing.Font('Segoe UI', 8.25)
+    $ui.FontTitle = New-Object System.Drawing.Font('Segoe UI Semibold', 15)
+    $ui.FontH2    = New-Object System.Drawing.Font('Segoe UI Semibold', 13)
+    $ui.SuppressSelect = $false; $ui.SuppressCheck = $false; $ui.CtlDirty = $false
+    $ui.ScanRunning = $false; $ui.ScanWasAll = $false; $ui.EditorProfile = $null
+    $ui.PlanCache = $null; $ui.TweaksLoaded = $false
+
+    $W = 1104; $H = 616   # usable tab-page size at the default window size; anchors handle resizing
+
+    $f = New-Object System.Windows.Forms.Form
+    $ui.Form = $f
+    $f.Text = "$($script:AppName) v$($script:AppVersion)"
+    $f.ClientSize = UiSz 1120 740
+    $f.MinimumSize = UiSz 1000 680
+    $f.StartPosition = 'CenterScreen'
+    $f.Font = $ui.Font
+    $f.ShowInTaskbar = $true
+    try { $f.Icon = $script:Tray.Icon } catch { }
+
+    # ----- Header -----
+    $hdr = New-Object System.Windows.Forms.Panel
+    $hdr.Dock = 'Top'; $hdr.Height = 68; $hdr.BackColor = $script:Theme.Header
+    $title = New-UiLabel $script:AppName 18 9 480 32
+    $title.Font = $ui.FontTitle; $title.ForeColor = [System.Drawing.Color]::White
+    $sub = New-UiLabel "v$($script:AppVersion)  |  controllers, companion apps, audio, mic hotkeys and performance per game" 20 42 520 18
+    $sub.ForeColor = $script:Theme.HeaderSub
+    $ui.ProfilePill = New-UiLabel 'IDLE' 506 21 220 26 'Top,Right'
+    $ui.MicPill = New-UiLabel 'MIC HOTKEYS OFF' 734 21 150 26 'Top,Right'
+    foreach ($pill in @($ui.ProfilePill, $ui.MicPill)) {
+        $pill.TextAlign = 'MiddleCenter'; $pill.ForeColor = [System.Drawing.Color]::White; $pill.Font = $ui.FontBold
+    }
+    $ui.BtnPause = New-UiButton 'Pause poller' 892 19 112 30 'Top,Right'
+    $ui.BtnSettings = New-UiButton 'Settings' 1012 19 92 30 'Top,Right'
+    foreach ($hb in @($ui.BtnPause, $ui.BtnSettings)) {
+        $hb.FlatStyle = 'Flat'; $hb.ForeColor = [System.Drawing.Color]::White
+        $hb.BackColor = [System.Drawing.Color]::FromArgb(42, 52, 70)
+        $hb.FlatAppearance.BorderColor = [System.Drawing.Color]::FromArgb(78, 90, 112)
+    }
+    $hdr.Controls.AddRange(@($title, $sub, $ui.ProfilePill, $ui.MicPill, $ui.BtnPause, $ui.BtnSettings))
+
+    # ----- Status bar -----
+    $strip = New-Object System.Windows.Forms.StatusStrip
+    $ui.StatusText = New-Object System.Windows.Forms.ToolStripStatusLabel('Ready')
+    $ui.StatusText.Spring = $true; $ui.StatusText.TextAlign = 'MiddleLeft'
+    $ui.StatusProgress = New-Object System.Windows.Forms.ToolStripProgressBar
+    $ui.StatusProgress.Style = 'Marquee'; $ui.StatusProgress.MarqueeAnimationSpeed = 30
+    $ui.StatusProgress.Size = UiSz 170 16; $ui.StatusProgress.Visible = $false
+    $ui.StatusRight = New-Object System.Windows.Forms.ToolStripStatusLabel('')
+    $ui.StatusRight.ForeColor = $script:Theme.Muted
+    [void]$strip.Items.Add($ui.StatusText); [void]$strip.Items.Add($ui.StatusProgress); [void]$strip.Items.Add($ui.StatusRight)
+
+    # ----- Main tabs -----
+    $tabs = New-Object System.Windows.Forms.TabControl
+    $ui.Tabs = $tabs
+    $tabs.Dock = 'Fill'; $tabs.Padding = UiPt 14 6
+    $pgProf = New-Object System.Windows.Forms.TabPage('Profiles');        $pgProf.Name = 'Profiles'
+    $pgDev  = New-Object System.Windows.Forms.TabPage('Devices');         $pgDev.Name = 'Devices'
+    $pgAud  = New-Object System.Windows.Forms.TabPage('Audio');           $pgAud.Name = 'Audio'
+    $pgMic  = New-Object System.Windows.Forms.TabPage('Mic Hotkeys');     $pgMic.Name = 'Mic'
+    $pgTw   = New-Object System.Windows.Forms.TabPage('Tweaks');          $pgTw.Name = 'Tweaks'
+    $pgLog  = New-Object System.Windows.Forms.TabPage('Log');             $pgLog.Name = 'Log'
+    foreach ($pg in @($pgProf, $pgDev, $pgAud, $pgMic, $pgTw, $pgLog)) { $pg.UseVisualStyleBackColor = $true; [void]$tabs.TabPages.Add($pg) }
+
+    $f.Controls.Add($tabs); $f.Controls.Add($strip); $f.Controls.Add($hdr)
+    $tabs.BringToFront()
+
+    # ================= Profiles tab =================
+    $l1 = New-UiLabel 'PROFILES' 12 12 262 18
+    $l1.Font = $ui.FontBold; $l1.ForeColor = $script:Theme.Muted
+    $l2 = New-UiLabel 'When several games run, the profile nearest the top wins.' 12 30 262 30
+    $l2.ForeColor = $script:Theme.Muted; $l2.Font = $ui.FontSmall
+    $lb = New-Object System.Windows.Forms.ListBox
+    $ui.ProfileList = $lb
+    $lb.Location = UiPt 12 62; $lb.Size = UiSz 262 398; $lb.Anchor = 'Top,Bottom,Left'
+    $lb.DrawMode = 'OwnerDrawFixed'; $lb.ItemHeight = 44; $lb.IntegralHeight = $false; $lb.BorderStyle = 'FixedSingle'
+    $y0 = 468
+    $ui.BtnNew    = New-UiButton 'New' 12 $y0 84 30 'Bottom,Left' $true
+    $ui.BtnDup    = New-UiButton 'Duplicate' 100 $y0 84 30 'Bottom,Left'
+    $ui.BtnDelete = New-UiButton 'Delete' 188 $y0 86 30 'Bottom,Left'
+    $ui.BtnUp     = New-UiButton ([string][char]0x25B2 + ' Move up') 12 ($y0 + 36) 129 30 'Bottom,Left'
+    $ui.BtnDown   = New-UiButton ([string][char]0x25BC + ' Move down') 145 ($y0 + 36) 129 30 'Bottom,Left'
+    $ui.BtnRename = New-UiButton 'Rename' 12 ($y0 + 72) 84 30 'Bottom,Left'
+    $ui.BtnImport = New-UiButton 'Import...' 100 ($y0 + 72) 84 30 'Bottom,Left'
+    $ui.BtnExport = New-UiButton 'Export...' 188 ($y0 + 72) 86 30 'Bottom,Left'
+    $ui.ProfileManual = New-UiButton 'Activate now (manual)' 12 ($y0 + 108) 262 30 'Bottom,Left'
+    $pgProf.Controls.AddRange(@($l1, $l2, $lb, $ui.BtnNew, $ui.BtnDup, $ui.BtnDelete, $ui.BtnUp, $ui.BtnDown, $ui.BtnRename, $ui.BtnImport, $ui.BtnExport, $ui.ProfileManual))
+
+    $ui.ProfileTitle = New-UiLabel '' 290 8 802 30 'Top,Left,Right'
+    $ui.ProfileTitle.Font = $ui.FontH2
+    $ui.ProfileSub = New-UiLabel '' 292 38 802 20 'Top,Left,Right'
+    $ui.ProfileSub.ForeColor = $script:Theme.Muted
+    $pt = New-Object System.Windows.Forms.TabControl
+    $ui.ProfileTabs = $pt
+    $pt.Location = UiPt 290 64; $pt.Size = UiSz 802 544; $pt.Anchor = 'Top,Bottom,Left,Right'
+    $pc  = New-Object System.Windows.Forms.TabPage('Controllers');      $pc.Name = 'Controllers'
+    $pa  = New-Object System.Windows.Forms.TabPage('Triggers & Apps');  $pa.Name = 'Apps'
+    $pau = New-Object System.Windows.Forms.TabPage('Audio & Mic');      $pau.Name = 'AudioMic'
+    $pp  = New-Object System.Windows.Forms.TabPage('Performance');      $pp.Name = 'Perf'
+    foreach ($pg in @($pc, $pa, $pau, $pp)) { $pg.UseVisualStyleBackColor = $true; [void]$pt.TabPages.Add($pg) }
+    $pgProf.Controls.AddRange(@($ui.ProfileTitle, $ui.ProfileSub, $pt))
+    $PW = 794; $PH = 516
+
+    # ----- Controllers page -----
+    $h = New-UiLabel 'Tick the controllers this profile uses. They are enabled while it is active; controllers that only other profiles use are disabled. The order of the ticked rows is the order used below.' 10 6 ($PW - 20) 36 'Top,Left,Right'
+    $h.ForeColor = $script:Theme.Muted
+    $ui.CtlList = New-UiListView 10 44 ($PW - 140) 342 @('#', 36, 'Controller', 230, 'Status', 90, 'VID / PID', 110, 'Instance ID', 330) $true
+    $ui.BtnCtlUp = New-UiButton ([string][char]0x25B2 + ' Up') ($PW - 120) 44 110 30 'Top,Right'
+    $ui.BtnCtlDown = New-UiButton ([string][char]0x25BC + ' Down') ($PW - 120) 80 110 30 'Top,Right'
+    $ui.BtnCtlRefresh = New-UiButton 'Rescan' ($PW - 120) 128 110 30 'Top,Right'
+    $ui.CtlAllHid = New-Object System.Windows.Forms.CheckBox
+    $ui.CtlAllHid.Text = 'Show all USB HID devices'; $ui.CtlAllHid.Location = UiPt ($PW - 120) 166; $ui.CtlAllHid.Size = UiSz 112 40; $ui.CtlAllHid.Anchor = 'Top,Right'
+    $pc.Controls.AddRange(@($h, $ui.CtlList, $ui.BtnCtlUp, $ui.BtnCtlDown, $ui.BtnCtlRefresh, $ui.CtlAllHid))
+    $ui.CtlScan = New-UiScanIndicator $pc 10 392
+    $ui.CtlEnforce = New-Object System.Windows.Forms.CheckBox
+    $ui.CtlEnforce.Text = 'Re-enable the ticked controllers one by one, in this order, whenever the profile activates (fixes the order games and joy.cpl see)'
+    $ui.CtlEnforce.Location = UiPt 10 418; $ui.CtlEnforce.Size = UiSz ($PW - 20) 22; $ui.CtlEnforce.Anchor = 'Bottom,Left,Right'
+    $ld = New-UiLabel 'Delay between controllers (ms):' 28 450 190 20 'Bottom,Left'
+    $ui.CtlDelay = New-Object System.Windows.Forms.NumericUpDown
+    $ui.CtlDelay.Location = UiPt 220 447; $ui.CtlDelay.Size = UiSz 80 24; $ui.CtlDelay.Anchor = 'Bottom,Left'
+    $ui.CtlDelay.Minimum = 100; $ui.CtlDelay.Maximum = 5000; $ui.CtlDelay.Increment = 50; $ui.CtlDelay.Value = 750
+    $ui.BtnOrderNow = New-UiButton 'Apply order now' 312 444 140 30 'Bottom,Left'
+    $ui.BtnJoy = New-UiButton 'Game Controllers...' 460 444 150 30 'Bottom,Left'
+    $ui.BtnCtlSave = New-UiButton 'Save controllers' ($PW - 150) 478 140 30 'Bottom,Right' $true
+    $pc.Controls.AddRange(@($ui.CtlEnforce, $ld, $ui.CtlDelay, $ui.BtnOrderNow, $ui.BtnJoy, $ui.BtnCtlSave))
+
+    # ----- Triggers & Apps page -----
+    $tbl = New-Object System.Windows.Forms.TableLayoutPanel
+    $tbl.Dock = 'Fill'; $tbl.ColumnCount = 3; $tbl.RowCount = 1; $tbl.Padding = New-Object System.Windows.Forms.Padding(4)
+    for ($i = 0; $i -lt 3; $i++) { [void]$tbl.ColumnStyles.Add((New-Object System.Windows.Forms.ColumnStyle([System.Windows.Forms.SizeType]::Percent, 33.33))) }
+    [void]$tbl.RowStyles.Add((New-Object System.Windows.Forms.RowStyle([System.Windows.Forms.SizeType]::Percent, 100)))
+    $g1 = New-PathGroup 'Trigger programs' 'The profile turns on while any of these programs is running.' 'Trig'
+    $g2 = New-PathGroup 'Companion apps' 'Started when the profile turns on and closed when it ends (JoyToKey, SimHub, VoiceAttack...).' 'Sec'
+    $g3 = New-PathGroup 'Close while active' 'Closed when the profile turns on (browsers, launchers, RGB or sync apps...).' 'Close'
+    $ui.TrigList = $g1.List; $ui.SecList = $g2.List; $ui.CloseList = $g3.List
+    $ui.CloseRestart = New-Object System.Windows.Forms.CheckBox
+    $ui.CloseRestart.Text = 'Restart them when the profile ends'; $ui.CloseRestart.AutoSize = $true
+    $g3.Flow.Controls.Add($ui.CloseRestart)
+    $tbl.Controls.Add($g1.Group, 0, 0); $tbl.Controls.Add($g2.Group, 1, 0); $tbl.Controls.Add($g3.Group, 2, 0)
+    $pa.Controls.Add($tbl)
+
+    # ----- Audio & Mic page -----
+    $gbA = New-Object System.Windows.Forms.GroupBox
+    $gbA.Text = 'Windows default audio while this profile is active'; $gbA.Location = UiPt 10 10; $gbA.Size = UiSz ($PW - 20) 172; $gbA.Anchor = 'Top,Left,Right'
+    $la1 = New-UiLabel 'Output (playback):' 16 30 140
+    $ui.PAudOut = New-Object System.Windows.Forms.ComboBox
+    $ui.PAudOut.DropDownStyle = 'DropDownList'; $ui.PAudOut.Location = UiPt 160 27; $ui.PAudOut.Size = UiSz ($PW - 220) 24; $ui.PAudOut.Anchor = 'Top,Left,Right'
+    $la2 = New-UiLabel 'Input (recording):' 16 64 140
+    $ui.PAudIn = New-Object System.Windows.Forms.ComboBox
+    $ui.PAudIn.DropDownStyle = 'DropDownList'; $ui.PAudIn.Location = UiPt 160 61; $ui.PAudIn.Size = UiSz ($PW - 220) 24; $ui.PAudIn.Anchor = 'Top,Left,Right'
+    $ui.BtnPAudRefresh = New-UiButton 'Refresh devices' 160 100 130 30
+    $ui.BtnPAudSave = New-UiButton 'Save audio' ($PW - 186) 100 140 30 'Top,Right' $true
+    $la3 = New-UiLabel "'(Use main default)' falls back to the main default set on the Audio tab." 16 140 ($PW - 60) 20
+    $la3.ForeColor = $script:Theme.Muted
+    $gbA.Controls.AddRange(@($la1, $ui.PAudOut, $la2, $ui.PAudIn, $ui.BtnPAudRefresh, $ui.BtnPAudSave, $la3))
+    $gbM = New-Object System.Windows.Forms.GroupBox
+    $gbM.Text = 'Mic hotkeys (push-to-talk, push-to-mute or toggle)'; $gbM.Location = UiPt 10 194; $gbM.Size = UiSz ($PW - 20) 110; $gbM.Anchor = 'Top,Left,Right'
+    $ui.MicSummary = New-UiLabel '' 16 28 ($PW - 60) 20
+    $ui.BtnMicEdit = New-UiButton 'Edit mic hotkeys...' 16 58 170 30 'Top,Left' $true
+    $gbM.Controls.AddRange(@($ui.MicSummary, $ui.BtnMicEdit))
+    $pau.Controls.AddRange(@($gbA, $gbM))
+
+    # ----- Performance page -----
+    $lp0 = New-UiLabel 'While this profile is active:' 10 10 400 20
+    $lp0.Font = $ui.FontBold
+    $lp1 = New-UiLabel 'Power plan:' 16 46 120
+    $ui.PerfPlan = New-Object System.Windows.Forms.ComboBox
+    $ui.PerfPlan.DropDownStyle = 'DropDownList'; $ui.PerfPlan.Location = UiPt 140 43; $ui.PerfPlan.Size = UiSz 340 24
+    $lp2 = New-UiLabel "Tip: the Tweaks tab can add Windows' Ultimate Performance plan." 492 46 290 34
+    $lp2.ForeColor = $script:Theme.Muted
+    $ui.PerfUsb = New-Object System.Windows.Forms.CheckBox
+    $ui.PerfUsb.Text = 'Turn off USB selective suspend (stops controllers and wheels dropping out or lagging)'; $ui.PerfUsb.Location = UiPt 16 84; $ui.PerfUsb.Size = UiSz 740 24
+    $ui.PerfMouse = New-Object System.Windows.Forms.CheckBox
+    $ui.PerfMouse.Text = 'Turn off mouse acceleration (Enhance pointer precision)'; $ui.PerfMouse.Location = UiPt 16 112; $ui.PerfMouse.Size = UiSz 740 24
+    $ui.PerfDns = New-Object System.Windows.Forms.CheckBox
+    $ui.PerfDns.Text = 'Flush the DNS cache when the profile turns on'; $ui.PerfDns.Location = UiPt 16 140; $ui.PerfDns.Size = UiSz 740 24
+    $lp3 = New-UiLabel 'Priority of the trigger programs:' 16 180 210
+    $ui.PerfPrio = New-Object System.Windows.Forms.ComboBox
+    $ui.PerfPrio.DropDownStyle = 'DropDownList'; $ui.PerfPrio.Location = UiPt 230 177; $ui.PerfPrio.Size = UiSz 200 24
+    [void]$ui.PerfPrio.Items.AddRange(@("Default (don't change)", 'Normal', 'Above normal', 'High'))
+    $lp4 = New-UiLabel "Everything on this page is put back when the profile ends, or at the next start if the app was closed unexpectedly. Apps to close are on the Triggers & Apps page. High priority can make voice chat or streaming software less responsive." 16 220 ($PW - 40) 54 'Top,Left,Right'
+    $lp4.ForeColor = $script:Theme.Muted
+    $ui.BtnPerfSave = New-UiButton 'Save performance' ($PW - 150) 478 140 30 'Bottom,Right' $true
+    $pp.Controls.AddRange(@($lp0, $lp1, $ui.PerfPlan, $lp2, $ui.PerfUsb, $ui.PerfMouse, $ui.PerfDns, $lp3, $ui.PerfPrio, $lp4, $ui.BtnPerfSave))
+
+    # ================= Devices tab =================
+    $ui.BtnDevRefresh = New-UiButton 'Rescan' 12 12 100 30 'Top,Left' $true
+    $ui.DevAllHid = New-Object System.Windows.Forms.CheckBox
+    $ui.DevAllHid.Text = 'Show all USB HID devices'; $ui.DevAllHid.Location = UiPt 122 17; $ui.DevAllHid.Size = UiSz 180 22
+    $ui.BtnDevEnable = New-UiButton 'Enable' 306 12 80 30
+    $ui.BtnDevDisable = New-UiButton 'Disable' 392 12 80 30
+    $ui.BtnDevCopy = New-UiButton 'Copy instance ID' 478 12 124 30
+    $ui.BtnDevJoy = New-UiButton 'Game Controllers...' 608 12 136 30
+    $ui.BtnDevMgr = New-UiButton 'Device Manager' 750 12 120 30
+    $ui.DevCount = New-UiLabel 'Not scanned yet' ($W - 220) 18 208 20 'Top,Right'
+    $ui.DevCount.TextAlign = 'MiddleRight'; $ui.DevCount.ForeColor = $script:Theme.Muted
+    $ui.DevList = New-UiListView 12 50 ($W - 24) ($H - 86) @('Device', 260, 'Status', 90, 'VID / PID', 110, 'Type', 120, 'Used by profiles', 180, 'Instance ID', 340)
+    $ui.DevList.MultiSelect = $true
+    $pgDev.Controls.AddRange(@($ui.BtnDevRefresh, $ui.DevAllHid, $ui.BtnDevEnable, $ui.BtnDevDisable, $ui.BtnDevCopy, $ui.BtnDevJoy, $ui.BtnDevMgr, $ui.DevCount, $ui.DevList))
+    $ui.DevScan = New-UiScanIndicator $pgDev 12 ($H - 28)
+
+    # ================= Audio tab =================
+    $gbMain = New-Object System.Windows.Forms.GroupBox
+    $gbMain.Text = 'Main default devices - Windows returns to these when no profile is active'; $gbMain.Location = UiPt 12 12; $gbMain.Size = UiSz ($W - 24) 140; $gbMain.Anchor = 'Top,Left,Right'
+    $lm1 = New-UiLabel 'Output (playback):' 16 30 140
+    $ui.MAudOut = New-Object System.Windows.Forms.ComboBox
+    $ui.MAudOut.DropDownStyle = 'DropDownList'; $ui.MAudOut.Location = UiPt 160 27; $ui.MAudOut.Size = UiSz ($W - 220) 24; $ui.MAudOut.Anchor = 'Top,Left,Right'
+    $lm2 = New-UiLabel 'Input (recording):' 16 64 140
+    $ui.MAudIn = New-Object System.Windows.Forms.ComboBox
+    $ui.MAudIn.DropDownStyle = 'DropDownList'; $ui.MAudIn.Location = UiPt 160 61; $ui.MAudIn.Size = UiSz ($W - 220) 24; $ui.MAudIn.Anchor = 'Top,Left,Right'
+    $ui.BtnMAudRefresh = New-UiButton 'Refresh devices' 160 98 130 30
+    $ui.BtnMAudSave = New-UiButton 'Save main defaults' ($W - 210) 98 160 30 'Top,Right' $true
+    $gbMain.Controls.AddRange(@($lm1, $ui.MAudOut, $lm2, $ui.MAudIn, $ui.BtnMAudRefresh, $ui.BtnMAudSave))
+    $lm3 = New-UiLabel 'Connected audio devices and where they are used' 12 164 600 20
+    $lm3.Font = $ui.FontBold
+    $ui.AudList = New-UiListView 12 188 ($W - 24) ($H - 200) @('Type', 80, 'Device', 380, 'Used by', 300, 'Mic hotkeys', 180)
+    $pgAud.Controls.AddRange(@($gbMain, $lm3, $ui.AudList))
+
+    # ================= Mic Hotkeys tab =================
+    $ui.MicBig = New-UiLabel 'OFF' 12 10 300 64
+    $ui.MicBig.Font = New-Object System.Drawing.Font('Segoe UI Semibold', 30)
+    $ui.MicStatus = New-UiLabel '' 14 78 ($W - 28) 40 'Top,Left,Right'
+    $ui.MicStatus.ForeColor = $script:Theme.Muted
+    $ui.BtnMicGlobal = New-UiButton 'Global mic hotkey settings...' 12 126 230 30 'Top,Left' $true
+    $ui.MicSuspend = New-Object System.Windows.Forms.CheckBox
+    $ui.MicSuspend.Text = 'Suspend mic hotkeys (unmute all controlled inputs)'; $ui.MicSuspend.Location = UiPt 256 130; $ui.MicSuspend.Size = UiSz 380 24
+    $lmc = New-UiLabel 'Per-profile mic hotkeys (double-click to edit)' 12 176 500 20
+    $lmc.Font = $ui.FontBold
+    $ui.MicList = New-UiListView 12 200 ($W - 24) ($H - 250) @('Profile', 280, 'Mic hotkeys', 500)
+    $ui.MicList.MultiSelect = $false
+    $ui.BtnMicProfile = New-UiButton "Edit selected profile's mic hotkeys..." 12 ($H - 40) 260 30 'Bottom,Left'
+    $pgMic.Controls.AddRange(@($ui.MicBig, $ui.MicStatus, $ui.BtnMicGlobal, $ui.MicSuspend, $lmc, $ui.MicList, $ui.BtnMicProfile))
+
+    # ================= Tweaks tab =================
+    $lt = New-UiLabel 'System-wide gaming and network tweaks. Each one is backed up when you apply it, and Revert puts the original value back. They stay in effect when this app is closed. Create a restore point first if you want a full safety net.' 12 8 ($W - 24) 40 'Top,Left,Right'
+    $lt.ForeColor = $script:Theme.Muted
+    $ui.TweakList = New-UiListView 12 52 ($W - 24) ($H - 150) @('Tweak (tick to select)', 360, 'Category', 90, 'Status', 110, 'Takes effect after', 130, 'Backup saved', 100) $true
+    $ui.TweakList.MultiSelect = $false
+    $ui.TweakDesc = New-UiLabel 'Select a tweak to see what it does.' 12 ($H - 92) ($W - 24) 44 'Bottom,Left,Right'
+    $ui.TweakDesc.BorderStyle = 'FixedSingle'; $ui.TweakDesc.Padding = New-Object System.Windows.Forms.Padding(6); $ui.TweakDesc.BackColor = [System.Drawing.Color]::White
+    $ui.BtnTweakApply = New-UiButton 'Apply ticked' 12 ($H - 40) 140 30 'Bottom,Left' $true
+    $ui.BtnTweakRevert = New-UiButton 'Revert ticked' 160 ($H - 40) 140 30 'Bottom,Left'
+    $ui.BtnTweakRefresh = New-UiButton 'Refresh status' 308 ($H - 40) 130 30 'Bottom,Left'
+    $ui.BtnRestorePoint = New-UiButton 'Create restore point' 446 ($H - 40) 170 30 'Bottom,Left'
+    $pgTw.Controls.AddRange(@($lt, $ui.TweakList, $ui.TweakDesc, $ui.BtnTweakApply, $ui.BtnTweakRevert, $ui.BtnTweakRefresh, $ui.BtnRestorePoint))
+
+    # ================= Log tab =================
+    $ui.BtnLogRefresh = New-UiButton 'Refresh' 12 10 90 30
+    $ui.BtnLogFolder = New-UiButton 'Open logs folder' 108 10 130 30
+    $ui.BtnLogClear = New-UiButton 'Clear log' 244 10 90 30
+    $ll = New-UiLabel 'Level:' 350 16 44
+    $ui.LogLevel = New-Object System.Windows.Forms.ComboBox
+    $ui.LogLevel.DropDownStyle = 'DropDownList'; $ui.LogLevel.Location = UiPt 396 13; $ui.LogLevel.Size = UiSz 110 24
+    [void]$ui.LogLevel.Items.AddRange(@('Disabled', 'Info', 'Debug'))
+    $ui.LogLevel.SelectedItem = [string]$script:AppSettings.LogLevel
+    $ui.LogAuto = New-Object System.Windows.Forms.CheckBox
+    $ui.LogAuto.Text = 'Refresh automatically'; $ui.LogAuto.Location = UiPt 522 15; $ui.LogAuto.Size = UiSz 180 22; $ui.LogAuto.Checked = $true
+    $ui.LogBox = New-Object System.Windows.Forms.TextBox
+    $ui.LogBox.Multiline = $true; $ui.LogBox.ReadOnly = $true; $ui.LogBox.ScrollBars = 'Both'; $ui.LogBox.WordWrap = $false
+    $ui.LogBox.Font = New-Object System.Drawing.Font('Consolas', 9); $ui.LogBox.BackColor = [System.Drawing.Color]::FromArgb(250, 250, 251)
+    $ui.LogBox.Location = UiPt 12 48; $ui.LogBox.Size = UiSz ($W - 24) ($H - 60); $ui.LogBox.Anchor = 'Top,Bottom,Left,Right'
+    $pgLog.Controls.AddRange(@($ui.BtnLogRefresh, $ui.BtnLogFolder, $ui.BtnLogClear, $ll, $ui.LogLevel, $ui.LogAuto, $ui.LogBox))
+    $ui.LogTimer = New-Object System.Windows.Forms.Timer
+    $ui.LogTimer.Interval = 2000
+
+    Register-ManagerEvents
+    Write-Log 'Manager window created.' 'Debug'
+}
+
+function Show-Manager([string]$Tab = '') {
+    if (-not $script:UI -or $script:UI.Form.IsDisposed) { Initialize-ManagerWindow }
+    $f = $script:UI.Form
+    if (-not $f.Visible) { $f.Show() }
+    if ($f.WindowState -eq [System.Windows.Forms.FormWindowState]::Minimized) { $f.WindowState = 'Normal' }
+    $f.Activate()
+    if ($Tab) { $script:UI.Tabs.SelectedTab = $script:UI.Tabs.TabPages[$Tab] }
+    Refresh-ProfileList
+    Update-ManagerHeader
+    $script:UI.LogTimer.Start()
+    if ($null -eq $script:DeviceCache -and -not $script:UI.ScanRunning) { Request-DeviceScan $false }
+}
+
+# ---------- Profile actions ----------
+function New-ProfileFromUi {
+    $raw = [Microsoft.VisualBasic.Interaction]::InputBox('Name for the new profile (e.g. Space, Racing, Flight):', $script:AppName, '')
+    $name = ([string]$raw).Trim()
+    if (-not $name) { return }
+    if ($script:Profiles | Where-Object { $_.Name -ieq $name }) {
+        [void][System.Windows.Forms.MessageBox]::Show("A profile named '$name' already exists.", $script:AppName)
+        return
+    }
+    $np = New-ProfileObject $name
+    [void]$script:Profiles.Add($np)
+    Save-Config
+    Write-Log "Created profile '$name' (manager)."
+    Rebuild-ContextMenu
+    Refresh-ProfileList $np
+    $script:UI.ProfileTabs.SelectedIndex = 0
+    $script:UI.StatusText.Text = "Profile '$name' created. Tick its controllers, then add the programs that should trigger it."
+}
+
+function Rename-ProfileFromUi {
+    $p = Get-SelectedProfile
+    if (-not $p) { return }
+    $raw = [Microsoft.VisualBasic.Interaction]::InputBox('New name for the profile:', $script:AppName, $p.Name)
+    $name = ([string]$raw).Trim()
+    if (-not $name -or $name -ceq $p.Name) { return }
+    if ($script:Profiles | Where-Object { $_.Name -ieq $name -and $_ -ne $p }) {
+        [void][System.Windows.Forms.MessageBox]::Show("A profile named '$name' already exists.", $script:AppName)
+        return
+    }
+    if ($script:ActiveProfileName -eq $p.Name) { $script:ActiveProfileName = $name }
+    if ($script:ManualOverrideName -eq $p.Name) { $script:ManualOverrideName = $name }
+    Write-Log "Renamed profile '$($p.Name)' to '$name'."
+    $p.Name = $name
+    Save-Config
+    Rebuild-ContextMenu
+    Refresh-ProfileList $p
+    $script:UI.ProfileTitle.Text = $name
+    Update-Tooltip
+}
+
+function Remove-ProfileFromUi {
+    $p = Get-SelectedProfile
+    if (-not $p) { return }
+    $ans = [System.Windows.Forms.MessageBox]::Show("Delete the profile '$($p.Name)'?", $script:AppName,
+        [System.Windows.Forms.MessageBoxButtons]::YesNo, [System.Windows.Forms.MessageBoxIcon]::Warning)
+    if ($ans -ne [System.Windows.Forms.DialogResult]::Yes) { return }
+    if ($script:ManualOverrideName -eq $p.Name) { $script:ManualOverrideName = '' }
+    if ($script:ActiveProfileName -eq $p.Name) { Apply-ProfileState -TargetProfileName '' }
+    [void]$script:Profiles.Remove($p)
+    $script:UI.CtlDirty = $false
+    Save-Config
+    Write-Log "Deleted profile '$($p.Name)' (manager)."
+    Rebuild-ContextMenu
+    Refresh-ProfileList
+    Update-Tooltip
+}
+
+function Move-ProfileFromUi([int]$Delta) {
+    $p = Get-SelectedProfile
+    if (-not $p) { return }
+    $i = $script:Profiles.IndexOf($p)
+    $j = $i + $Delta
+    if ($j -lt 0 -or $j -ge $script:Profiles.Count) { return }
+    $script:Profiles.RemoveAt($i)
+    $script:Profiles.Insert($j, $p)
+    Save-Config
+    Rebuild-ContextMenu
+    Refresh-ProfileList $p
+}
+
+function Copy-ProfileFromUi {
+    $p = Get-SelectedProfile
+    if (-not $p) { return }
+    $c = Copy-ProfileObject $p (Get-UniqueProfileName "$($p.Name) copy")
+    [void]$script:Profiles.Insert($script:Profiles.IndexOf($p) + 1, $c)
+    Save-Config
+    Rebuild-ContextMenu
+    Refresh-ProfileList $c
+}
+
+function Export-ProfilesFromUi([bool]$All) {
+    $list = if ($All) { @($script:Profiles) } else { @(Get-SelectedProfile | Where-Object { $_ }) }
+    if ($list.Count -eq 0) { return }
+    $dlg = New-Object System.Windows.Forms.SaveFileDialog
+    $dlg.Filter = 'Profile export (*.json)|*.json'
+    $safeName = ([string]$list[0].Name) -replace '[\\/:*?<>|"]', '_'
+    $dlg.FileName = if ($All) { 'ControllerProfiles.json' } else { "$safeName.json" }
+    if ($dlg.ShowDialog($script:UI.Form) -eq [System.Windows.Forms.DialogResult]::OK) {
+        try {
+            $payload = [pscustomobject]@{ ExportedFrom = $script:AppName; Version = $script:AppVersion; Profiles = $list }
+            $payload | ConvertTo-Json -Depth 10 | Set-Content -LiteralPath $dlg.FileName -Encoding UTF8
+            Write-Log "Exported $($list.Count) profile(s) to '$($dlg.FileName)'."
+            $script:UI.StatusText.Text = "Exported $($list.Count) profile(s)."
+        } catch {
+            [void][System.Windows.Forms.MessageBox]::Show("Export failed: $($_.Exception.Message)", $script:AppName)
+        }
+    }
+    $dlg.Dispose()
+}
+
+function Import-ProfilesFromUi {
+    $dlg = New-Object System.Windows.Forms.OpenFileDialog
+    $dlg.Filter = 'Profile export (*.json)|*.json|All files (*.*)|*.*'
+    if ($dlg.ShowDialog($script:UI.Form) -eq [System.Windows.Forms.DialogResult]::OK) {
+        try {
+            $raw = Get-Content -LiteralPath $dlg.FileName -Raw | ConvertFrom-Json
+            $items = if ($raw.Profiles) { @($raw.Profiles) } elseif ($raw.Name) { @($raw) } else { @() }
+            $added = @()
+            foreach ($r in $items) {
+                if (-not $r.Name) { continue }
+                $np = ConvertTo-ProfileObject $r
+                $np.Name = Get-UniqueProfileName $np.Name
+                [void]$script:Profiles.Add($np)
+                $added += $np
+            }
+            Save-Config
+            Rebuild-ContextMenu
+            if ($added.Count -gt 0) { Refresh-ProfileList $added[0] }
+            Write-Log "Imported $($added.Count) profile(s) from '$($dlg.FileName)'."
+            [void][System.Windows.Forms.MessageBox]::Show(
+                "Imported $($added.Count) profile(s).`n`nController IDs are specific to the PC they came from. If these profiles came from another PC, re-tick the controllers on each profile's Controllers page.",
+                $script:AppName)
+        } catch {
+            [void][System.Windows.Forms.MessageBox]::Show("Import failed: $($_.Exception.Message)", $script:AppName)
+        }
+    }
+    $dlg.Dispose()
+}
+
+function Confirm-ControllerChanges {
+    # Asks about unsaved controller ticks before the editor switches to another profile
+    $ui = $script:UI
+    if (-not $ui.CtlDirty -or -not $ui.EditorProfile) { return }
+    $ans = [System.Windows.Forms.MessageBox]::Show("Save the controller changes for '$($ui.EditorProfile.Name)'?", $script:AppName,
+        [System.Windows.Forms.MessageBoxButtons]::YesNo, [System.Windows.Forms.MessageBoxIcon]::Question)
+    if ($ans -eq [System.Windows.Forms.DialogResult]::Yes) { Save-ControllerPage }
+    $ui.CtlDirty = $false
+}
+
+function Edit-ProfileMic($ProfileObj) {
+    if (-not $ProfileObj) { return }
+    $res = Show-PttSettingsDialog -Title "Mic Hotkeys - $($ProfileObj.Name)" -Current $ProfileObj.Ptt -IsProfile $true -ProfileName $ProfileObj.Name
+    if ($null -eq $res) { return }
+    $ProfileObj.Ptt = $res
+    Save-Config
+    Write-Log "Updated mic hotkeys for '$($ProfileObj.Name)' (Mode: $($res.Mode), HotkeyMode: $($res.HotkeyMode))."
+    Update-PttEngine
+    Update-Tooltip
+    Rebuild-ContextMenu
+    if ($script:UI.EditorProfile -eq $ProfileObj) { $script:UI.MicSummary.Text = "Mic hotkeys for this profile: $(Get-PttProfileSummary $ProfileObj)" }
+    Fill-MicProfileList
+}
+
+# ---------- Event wiring ----------
+function Register-ManagerEvents {
+    $ui = $script:UI
+
+    $ui.Form.Add_FormClosing({
+        param($s, $e)
+        if (-not $script:Exiting -and $e.CloseReason -eq [System.Windows.Forms.CloseReason]::UserClosing) {
+            Confirm-ControllerChanges
+            $e.Cancel = $true
+            $script:UI.Form.Hide()
+            $script:UI.LogTimer.Stop()
+        }
+    })
+
+    $ui.BtnPause.Add_Click({
+        $script:IsPaused = -not $script:IsPaused
+        Write-Log $(if ($script:IsPaused) { 'Polling paused by user.' } else { 'Polling resumed by user.' })
+        Update-Tooltip
+        Rebuild-ContextMenu
+    })
+    $ui.BtnSettings.Add_Click({ try { Show-SettingsDialog } catch { Write-Log "Settings error: $($_.Exception.Message)" } })
+
+    $ui.Tabs.Add_SelectedIndexChanged({
+        $name = $script:UI.Tabs.SelectedTab.Name
+        switch ($name) {
+            'Devices' { if ($null -eq $script:DeviceCache) { Request-DeviceScan $script:UI.DevAllHid.Checked } else { Fill-DeviceList } }
+            'Audio'   { Fill-MainAudio }
+            'Mic'     { Fill-MicProfileList; Update-MicTab }
+            'Tweaks'  { if (-not $script:UI.TweaksLoaded) { $script:UI.TweaksLoaded = $true; Refresh-TweakList } }
+            'Log'     { Refresh-LogView }
+        }
+    })
+
+    # ----- Profiles list -----
+    $ui.ProfileList.Add_DrawItem({
+        param($s, $e)
+        try {
+            if ($e.Index -lt 0 -or $e.Index -ge $script:Profiles.Count) { return }
+            $p = $script:Profiles[$e.Index]
+            $g = $e.Graphics
+            $g.SmoothingMode = [System.Drawing.Drawing2D.SmoothingMode]::AntiAlias
+            $b = $e.Bounds
+            $sel = (($e.State -band [System.Windows.Forms.DrawItemState]::Selected) -ne 0)
+            $bg = if ($sel) { $script:Theme.AccentBg } else { [System.Drawing.Color]::White }
+            $br = New-Object System.Drawing.SolidBrush($bg); $g.FillRectangle($br, $b); $br.Dispose()
+            if ($sel) { $br = New-Object System.Drawing.SolidBrush($script:Theme.Accent); $g.FillRectangle($br, $b.X, $b.Y, 4, $b.Height); $br.Dispose() }
+            $dot = if ($script:ManualOverrideName -eq $p.Name) { $script:Theme.Accent } elseif ($script:ActiveProfileName -eq $p.Name) { $script:Theme.Ok } else { [System.Drawing.Color]::FromArgb(205, 209, 215) }
+            $br = New-Object System.Drawing.SolidBrush($dot); $g.FillEllipse($br, ($b.X + 12), ($b.Y + 16), 10, 10); $br.Dispose()
+            [System.Windows.Forms.TextRenderer]::DrawText($g, [string]$p.Name, $script:UI.FontBold, (UiPt ($b.X + 30) ($b.Y + 4)), [System.Drawing.Color]::FromArgb(25, 30, 40))
+            [System.Windows.Forms.TextRenderer]::DrawText($g, (Get-ProfileSubtitle $p), $script:UI.FontSmall, (UiPt ($b.X + 30) ($b.Y + 24)), $script:Theme.Muted)
+            $pen = New-Object System.Drawing.Pen([System.Drawing.Color]::FromArgb(236, 238, 241))
+            $g.DrawLine($pen, $b.X, ($b.Bottom - 1), $b.Right, ($b.Bottom - 1)); $pen.Dispose()
+        } catch { }
+    })
+    $ui.ProfileList.Add_SelectedIndexChanged({
+        if ($script:UI.SuppressSelect) { return }
+        $p = Get-SelectedProfile
+        if ($p -eq $script:UI.EditorProfile) { return }
+        Confirm-ControllerChanges
+        Load-ProfileEditor
+        Update-ManagerHeader
+    })
+    $ui.ProfileList.Add_DoubleClick({ Rename-ProfileFromUi })
+
+    $ui.BtnNew.Add_Click({ Confirm-ControllerChanges; New-ProfileFromUi })
+    $ui.BtnDup.Add_Click({ Confirm-ControllerChanges; Copy-ProfileFromUi })
+    $ui.BtnDelete.Add_Click({ Remove-ProfileFromUi })
+    $ui.BtnUp.Add_Click({ Move-ProfileFromUi -1 })
+    $ui.BtnDown.Add_Click({ Move-ProfileFromUi 1 })
+    $ui.BtnRename.Add_Click({ Rename-ProfileFromUi })
+    $ui.BtnImport.Add_Click({ Confirm-ControllerChanges; Import-ProfilesFromUi })
+    $ui.ExportMenu = New-Object System.Windows.Forms.ContextMenuStrip
+    $miExpOne = $ui.ExportMenu.Items.Add('Export the selected profile...')
+    $miExpAll = $ui.ExportMenu.Items.Add('Export all profiles...')
+    $miExpOne.Add_Click({ Export-ProfilesFromUi $false })
+    $miExpAll.Add_Click({ Export-ProfilesFromUi $true })
+    $ui.BtnExport.Add_Click({ $script:UI.ExportMenu.Show($script:UI.BtnExport, (UiPt 0 $script:UI.BtnExport.Height)) })
+    $ui.ProfileManual.Add_Click({
+        $p = Get-SelectedProfile
+        if (-not $p) { return }
+        if ($script:ManualOverrideName -eq $p.Name) {
+            $script:ManualOverrideName = ''
+            Write-Log "Manual override disabled for '$($p.Name)'."
+            Check-Pollers
+        } else {
+            $script:ManualOverrideName = $p.Name
+            Write-Log "Manual override enabled for '$($p.Name)'."
+            Set-Busy "Activating '$($p.Name)'..."
+            try { Apply-ProfileState -TargetProfileName $p.Name -ForceReapply $true } finally { Clear-Busy "'$($p.Name)' is active (manual)." }
+        }
+        Update-Tooltip
+        Rebuild-ContextMenu
+    })
+
+    $ui.ProfileTabs.Add_SelectedIndexChanged({
+        if ($script:UI.ProfileTabs.SelectedTab.Name -eq 'Controllers' -and $null -eq $script:DeviceCache) { Request-DeviceScan $false }
+    })
+
+    # ----- Controllers page -----
+    $ui.CtlList.Add_ItemChecked({
+        if ($script:UI.SuppressCheck) { return }
+        $script:UI.CtlDirty = $true
+        Update-ControllerOrderNumbers
+    })
+    $ui.BtnCtlUp.Add_Click({ Move-ControllerItem -1 })
+    $ui.BtnCtlDown.Add_Click({ Move-ControllerItem 1 })
+    $ui.BtnCtlRefresh.Add_Click({ Request-DeviceScan ($script:UI.CtlAllHid.Checked -or $script:UI.DevAllHid.Checked) })
+    $ui.CtlAllHid.Add_CheckedChanged({
+        if ($script:UI.CtlAllHid.Checked -and -not $script:UI.ScanWasAll) { Request-DeviceScan $true } else { Fill-ControllerList }
+    })
+    $ui.CtlEnforce.Add_Click({ $script:UI.CtlDirty = $true })
+    $ui.CtlDelay.Add_ValueChanged({ $script:UI.CtlDirty = $true })
+    $ui.BtnCtlSave.Add_Click({ Save-ControllerPage })
+    $ui.BtnOrderNow.Add_Click({
+        $p = $script:UI.EditorProfile
+        if (-not $p) { return }
+        if ($script:ActiveProfileName -ne $p.Name) {
+            [void][System.Windows.Forms.MessageBox]::Show("'$($p.Name)' isn't active right now. Start one of its trigger programs or click 'Activate now (manual)' first, so its controllers are the ones in use.", $script:AppName)
+            return
+        }
+        if ($script:UI.CtlDirty) { Save-ControllerPage }
+        if (@($p.DeviceIds).Count -lt 2) {
+            [void][System.Windows.Forms.MessageBox]::Show('Tick at least two controllers to set an order.', $script:AppName)
+            return
+        }
+        Invoke-DeviceOrder $p
+        $script:UI.StatusText.Text = "Controllers re-enabled in order. Check the order in Game Controllers (joy.cpl) or in your game."
+        Request-DeviceScan $script:UI.ScanWasAll
+    })
+    $joy = { try { Start-Process -FilePath (Join-Path $env:SystemRoot 'System32\control.exe') -ArgumentList 'joy.cpl' } catch { } }
+    $ui.BtnJoy.Add_Click($joy)
+    $ui.BtnDevJoy.Add_Click($joy)
+
+    # ----- Triggers & Apps page -----
+    $ui.CloseRestart.Add_Click({
+        $p = $script:UI.EditorProfile
+        if (-not $p) { return }
+        $p.Perf.RestartClosedApps = $script:UI.CloseRestart.Checked
+        Save-Config
+    })
+
+    # ----- Audio & Mic page -----
+    $ui.BtnPAudRefresh.Add_Click({ if ($script:UI.EditorProfile) { Fill-ProfileAudio } })
+    $ui.BtnPAudSave.Add_Click({
+        $p = $script:UI.EditorProfile
+        if (-not $p) { return }
+        $o = Get-ComboAudioChoice $script:UI.PAudOut $script:UI.PAudOutIds
+        $i = Get-ComboAudioChoice $script:UI.PAudIn $script:UI.PAudInIds
+        $p.AudioOutputId = $o.Id; $p.AudioOutputName = $o.Name
+        $p.AudioInputId = $i.Id; $p.AudioInputName = $i.Name
+        Save-Config
+        Rebuild-ContextMenu
+        Write-Log "Updated audio devices for '$($p.Name)' (Output: '$($o.Name)', Input: '$($i.Name)')."
+        if ($script:ActiveProfileName -eq $p.Name) { Set-AudioForProfile $p }
+        $script:UI.StatusText.Text = 'Audio saved.'
+    })
+    $ui.BtnMicEdit.Add_Click({ Edit-ProfileMic $script:UI.EditorProfile })
+
+    # ----- Performance page -----
+    $ui.BtnPerfSave.Add_Click({
+        $p = $script:UI.EditorProfile
+        if (-not $p) { return }
+        $idx = $script:UI.PerfPlan.SelectedIndex
+        $guid = if ($idx -ge 0) { [string]$script:UI.PlanIds[$idx] } else { '' }
+        $p.Perf.PowerPlan = $guid
+        $p.Perf.PowerPlanName = if ($guid) { ([string]$script:UI.PerfPlan.Items[$idx]) -replace '\s+\((current|missing)\)$', '' } else { '' }
+        $p.Perf.UsbSuspendOff = $script:UI.PerfUsb.Checked
+        $p.Perf.MouseAccelOff = $script:UI.PerfMouse.Checked
+        $p.Perf.FlushDns = $script:UI.PerfDns.Checked
+        $p.Perf.TriggerPriority = $script:PriorityChoices[[Math]::Max(0, $script:UI.PerfPrio.SelectedIndex)]
+        Save-Config
+        Write-Log "Updated performance options for '$($p.Name)' (plan '$($p.Perf.PowerPlanName)', USB suspend off $($p.Perf.UsbSuspendOff), mouse accel off $($p.Perf.MouseAccelOff), DNS flush $($p.Perf.FlushDns), priority $($p.Perf.TriggerPriority))."
+        if ($script:ActiveProfileName -eq $p.Name) {
+            Set-Busy "Applying performance options for '$($p.Name)'..."
+            try { Restore-PerfState; Apply-PerfForProfile $p; Update-TriggerPriority } finally { Clear-Busy 'Performance options saved and applied.' }
+            $script:UI.PlanCache = $null
+        } else {
+            $script:UI.StatusText.Text = 'Performance options saved. They apply when the profile activates.'
+        }
+    })
+
+    # ----- Devices tab -----
+    $ui.BtnDevRefresh.Add_Click({ Request-DeviceScan ($script:UI.CtlAllHid.Checked -or $script:UI.DevAllHid.Checked) })
+    $ui.DevAllHid.Add_CheckedChanged({
+        if ($script:UI.DevAllHid.Checked -and -not $script:UI.ScanWasAll) { Request-DeviceScan $true } else { Fill-DeviceList }
+    })
+    $ui.BtnDevEnable.Add_Click({ Set-SelectedDevicesState $true })
+    $ui.BtnDevDisable.Add_Click({ Set-SelectedDevicesState $false })
+    $ui.BtnDevCopy.Add_Click({
+        $ids = @($script:UI.DevList.SelectedItems | ForEach-Object { [string]$_.Tag })
+        if ($ids.Count -gt 0) { [System.Windows.Forms.Clipboard]::SetText(($ids -join "`r`n")); $script:UI.StatusText.Text = "Copied $($ids.Count) instance ID(s)." }
+    })
+    $ui.BtnDevMgr.Add_Click({ try { Start-Process -FilePath 'devmgmt.msc' } catch { } })
+
+    # ----- Audio tab -----
+    $ui.BtnMAudRefresh.Add_Click({ Fill-MainAudio })
+    $ui.BtnMAudSave.Add_Click({
+        $o = Get-ComboAudioChoice $script:UI.MAudOut $script:UI.MAudOutIds
+        $i = Get-ComboAudioChoice $script:UI.MAudIn $script:UI.MAudInIds
+        $script:DefaultAudio.OutputId = $o.Id; $script:DefaultAudio.OutputName = $o.Name
+        $script:DefaultAudio.InputId = $i.Id; $script:DefaultAudio.InputName = $i.Name
+        Save-Config
+        Write-Log "Updated main default audio (Output: '$($o.Name)', Input: '$($i.Name)')."
+        $activeObj = $script:Profiles | Where-Object { $_.Name -eq $script:ActiveProfileName } | Select-Object -First 1
+        Set-AudioForProfile $activeObj
+        Fill-MainAudio
+        $script:UI.StatusText.Text = 'Main default audio saved.'
+    })
+
+    # ----- Mic tab -----
+    $ui.BtnMicGlobal.Add_Click({
+        $res = Show-PttSettingsDialog -Title 'Global Mic Hotkey Settings' -Current $script:GlobalPtt -IsProfile $false
+        if ($null -ne $res) {
+            $script:GlobalPtt = $res
+            Save-Config
+            Write-Log "Updated global mic hotkeys (Enabled: $($res.Enabled), HotkeyMode: $($res.HotkeyMode))."
+            Update-PttEngine
+            Update-Tooltip
+            Rebuild-ContextMenu
+            Update-MicTab
+        }
+    })
+    $ui.MicSuspend.Add_Click({
+        $script:PttSuspended = $script:UI.MicSuspend.Checked
+        Write-Log $(if ($script:PttSuspended) { 'Mic hotkeys suspended by user.' } else { 'Mic hotkeys resumed by user.' })
+        Update-PttEngine
+        Update-Tooltip
+        Rebuild-ContextMenu
+    })
+    $editMic = {
+        if ($script:UI.MicList.SelectedItems.Count -gt 0) { Edit-ProfileMic $script:UI.MicList.SelectedItems[0].Tag }
+    }
+    $ui.MicList.Add_DoubleClick($editMic)
+    $ui.BtnMicProfile.Add_Click($editMic)
+
+    # ----- Tweaks tab -----
+    $ui.TweakList.Add_SelectedIndexChanged({
+        if ($script:UI.TweakList.SelectedItems.Count -eq 0) { return }
+        $d = $script:UI.TweakList.SelectedItems[0].Tag
+        $script:UI.TweakDesc.Text = "$($d.Description)$(if ($d.Restart) { "  Takes full effect after: $($d.Restart.ToLower())." })"
+    })
+    $ui.BtnTweakApply.Add_Click({ Invoke-CheckedTweaks $true })
+    $ui.BtnTweakRevert.Add_Click({ Invoke-CheckedTweaks $false })
+    $ui.BtnTweakRefresh.Add_Click({ Refresh-TweakList })
+    $ui.BtnRestorePoint.Add_Click({
+        $script:UI.BtnRestorePoint.Enabled = $false
+        Start-BgTask -Name 'Creating a restore point' -Script "Checkpoint-Computer -Description 'Controller Profile Monitor tweaks' -RestorePointType MODIFY_SETTINGS -ErrorAction Stop; 'OK'" -Parameters @{} -OnDone {
+            param($result, $err)
+            $script:UI.BtnRestorePoint.Enabled = $true
+            if ($err) {
+                Write-Log "Restore point failed: $err"
+                [void][System.Windows.Forms.MessageBox]::Show("The restore point could not be created:`n$err`n`nSystem Protection may be turned off for your system drive.", $script:AppName)
+            } else {
+                Write-Log 'Restore point created.'
+                [void][System.Windows.Forms.MessageBox]::Show("Restore point requested. (Windows skips it if another restore point was created in the last 24 hours.)", $script:AppName)
+            }
+        }
+    })
+
+    # ----- Log tab -----
+    $ui.BtnLogRefresh.Add_Click({ Refresh-LogView })
+    $ui.BtnLogFolder.Add_Click({ try { Start-Process explorer.exe $script:AppDir } catch { } })
+    $ui.BtnLogClear.Add_Click({
+        try { Remove-Item -LiteralPath $script:LogPath -Force -ErrorAction SilentlyContinue } catch { }
+        Write-Log 'Log cleared by user.'
+        Refresh-LogView
+    })
+    $ui.LogLevel.Add_SelectedIndexChanged({
+        $new = [string]$script:UI.LogLevel.SelectedItem
+        if (-not $new -or $new -eq [string]$script:AppSettings.LogLevel) { return }
+        Write-Log "Log level changing from $($script:AppSettings.LogLevel) to $new."
+        $script:AppSettings.LogLevel = $new
+        Set-LogLevel $new
+        Save-Config
+        Write-Log "Log level is now $new."
+        Refresh-LogView
+    })
+    $ui.LogTimer.Add_Tick({
+        $u = $script:UI
+        if ($u.Form.Visible -and $u.LogAuto.Checked -and $u.Tabs.SelectedTab.Name -eq 'Log') { Refresh-LogView }
+    })
+}
+
+# ---------- Start Push-to-Talk engine ----------
+try {
+    [PushToTalk]::Start()
+    if ([PushToTalk]::HookInstalled) {
+        Write-Log 'Mic hotkey keyboard hook installed.' 'Debug'
+    } else {
+        Write-Log 'WARNING: Push-to-talk keyboard hook could not be installed; mic hotkeys will not work.'
+    }
+    # If a previous run was killed while inputs were muted, unmute everything push-to-talk may have touched.
+    $pttKnownIds = Get-AllPttInputIds
+    if ($pttKnownIds.Count -gt 0) { [PushToTalk]::ReleaseDevices([string[]]$pttKnownIds) }
+} catch {
+    Write-Log "Push-to-talk engine start error: $($_.Exception.Message)"
+}
+Update-PttEngine
 
 Update-Tooltip
 Rebuild-ContextMenu
 $script:Tray.Visible = $true
 
-# Prompt first-time users to create their first profile
-if ($script:Profiles.Count -eq 0) {
-    $firstRun = [System.Windows.Forms.MessageBox]::Show(
-        "No controller profiles exist yet.`n`nWould you like to create your first custom profile now?",
-        'Welcome to Controller Profile Monitor',
-        [System.Windows.Forms.MessageBoxButtons]::YesNo,
-        [System.Windows.Forms.MessageBoxIcon]::Question
-    )
-    if ($firstRun -eq [System.Windows.Forms.DialogResult]::Yes) {
-        New-CustomProfileWizard
-    }
+$script:Tray.Add_DoubleClick({ Show-Manager })
+
+# ---------- First run / installed copy ----------
+Sync-LocalCopy
+$script:WasFirstRun = -not [bool]$script:AppSettings.FirstRunDone
+Invoke-FirstRun
+Rebuild-ContextMenu   # reflect any 'Launch at Startup' change made during first run
+
+# Keep the tray tooltip's Mic: LIVE / MUTED in step with the engine
+$script:LastMicOpen = $null
+$script:MicStateTimer = New-Object System.Windows.Forms.Timer
+$script:MicStateTimer.Interval = 200
+$script:MicStateTimer.Add_Tick({
+    try {
+        $open = [PushToTalk]::IsMicOpen
+        if ($open -ne $script:LastMicOpen) {
+            $script:LastMicOpen = $open
+            Update-Tooltip
+        }
+    } catch { }
+})
+$script:MicStateTimer.Start()
+
+# First run, or nothing set up yet: open the manager so profiles can be created
+if ($script:Profiles.Count -eq 0 -or $script:WasFirstRun) {
+    try { Show-Manager 'Profiles' } catch { Write-Log "Manager window error: $($_.Exception.Message)" }
+}
+
+# Undo performance changes a previous session left behind (e.g. it was killed while a profile was active)
+if ($script:PerfState) {
+    Write-Log 'Restoring performance settings left over from the previous session.'
+    Restore-PerfState
 }
 
 # ---------- Dynamic Poller Loop ----------
@@ -804,6 +5078,7 @@ function Check-Pollers {
         $exists = $script:Profiles | Where-Object { $_.Name -eq $script:ManualOverrideName } | Select-Object -First 1
         if ($exists) {
             Apply-ProfileState -TargetProfileName $script:ManualOverrideName
+            Update-TriggerPriority
             return
         } else {
             $script:ManualOverrideName = ''
@@ -819,25 +5094,55 @@ function Check-Pollers {
             break
         }
     }
+    if ($matchedProfileName -ne $script:ActiveProfileName) {
+        Write-Log "Poller: trigger match changed to '$matchedProfileName' (was '$($script:ActiveProfileName)')." 'Debug'
+    }
 
     Apply-ProfileState -TargetProfileName $matchedProfileName
+    Update-TriggerPriority
+
+    # First poll only: if nothing is running at launch, put audio on the main default
+    if (-not $script:AudioStartupApplied) {
+        $script:AudioStartupApplied = $true
+        if (-not $matchedProfileName) { Set-AudioForProfile $null }
+    }
 }
 
 $script:Timer = New-Object System.Windows.Forms.Timer
 $script:Timer.Interval = $script:PollMs
+$script:InPoll = $false
 $script:Timer.Add_Tick({
+    # Re-entrancy guard: ordered controller enabling and busy dialogs pump messages, which can fire this timer again
+    if ($script:InPoll) { return }
+    $script:InPoll = $true
     try { Check-Pollers }
     catch { Write-Log "Tick error: $($_.Exception.Message)" }
+    finally { $script:InPoll = $false }
 })
 
-Write-Log 'Dynamic Poller Engine Started Successfully.'
+Write-Log "Started v$($script:AppVersion). $($script:Profiles.Count) profile(s). Log level: $($script:AppSettings.LogLevel)."
+Write-Log "Environment: PowerShell $($PSVersionTable.PSVersion), $([Environment]::OSVersion.VersionString), script: $(if ($script:SourceScriptPath) { $script:SourceScriptPath } else { '(in memory)' })" 'Debug'
+Write-Log 'Dynamic Poller Engine Started Successfully.' 'Debug'
 Check-Pollers
+$script:StartupDone = $true
 $script:Timer.Start()
+
+# Automatic update check, once, 15 seconds after startup
+if ([bool]$script:AppSettings.AutoCheckUpdates) {
+    $script:UpdateTimer = New-Object System.Windows.Forms.Timer
+    $script:UpdateTimer.Interval = 15000
+    $script:UpdateTimer.Add_Tick({
+        $script:UpdateTimer.Stop()
+        try { Check-ForUpdate $true } catch { Write-Log "Auto update check error: $($_.Exception.Message)" }
+    })
+    $script:UpdateTimer.Start()
+}
 
 try {
     [System.Windows.Forms.Application]::Run()
 } finally {
     Apply-ProfileState -TargetProfileName ''
+    try { [PushToTalk]::Shutdown() } catch { }
     try { $script:Mutex.ReleaseMutex() } catch { }
     Write-Log 'Exited.'
 }
