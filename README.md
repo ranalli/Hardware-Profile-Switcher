@@ -2,10 +2,11 @@
 
 A lightweight Windows system tray utility that automatically manages custom HID game controller profiles (such as VIRPIL, Simucube, or Heusinkveld setups), companion apps (such as **JoyToKey**, **SimHub**, or **VoiceAttack**), Windows default audio devices, and microphone hotkeys based on which trigger executables are running.
 
-**Current version: 6.2.0**
+**Current version: 6.6.3**
 
 ## Features
 
+- **Joystick IDs (new in 6.3):** Checks each of Windows' 16 game controller IDs and shows which ones games can actually use. It finds broken, leftover and duplicate IDs and connected controllers with no ID. One click fixes them. You can also move or swap IDs, rebuild the whole list, reset Windows' cached controller data, and remove ghost devices. Every change is backed up first.
 - **Dashboard (new in 6.2):** The manager opens on a status overview: active profile, controllers, mic hotkeys, power plan and tweaks, audio, per-profile usage stats, recent activity, and quick actions.
 - **Manager window (new in 6.1):** One window to create and manage everything, with tabs for Profiles, Devices, Audio, Mic Hotkeys, Tweaks, and Log. Device scans run in the background with progress bars, so the window stays responsive.
 - **Controller order (new in 6.1):** A profile can re-enable its controllers one at a time in an order you choose when it activates. Games and `joy.cpl` generally number controllers in the order they appear, so this keeps your stick, throttle, and pedals in the same slots.
@@ -79,6 +80,8 @@ The header shows the active profile and the mic state, with **Pause poller** and
 | **Profiles** | Create, duplicate, rename, delete, reorder, import and export profiles, or activate one manually. The profile nearest the top wins when several trigger programs run. Each profile has four pages, described below. |
 | **Devices** | All connected game controllers (optionally every USB HID device) with status, VID/PID, and which profiles use them. Enable or disable devices, copy instance IDs, open Game Controllers (`joy.cpl`) or Device Manager, or click **Test input** to open the selected device in the Controller Test tab. |
 | **Controller Test** | Live diagnostics for one controller at a time. See [Controller test](#controller-test). |
+| **Joystick IDs** | Windows' controller ID list, with problem detection, fixes and reset tools. See [Joystick IDs](#joystick-ids). |
+| **USB Ports** | The USB tree: every USB controller, hub and port, with game controllers highlighted, plus a summary of where each game controller is plugged in. See [USB ports](#usb-ports). |
 | **Audio** | The main default output and input, plus every connected audio device and where it is used. |
 | **Mic Hotkeys** | A large LIVE / MUTED / OFF indicator, the global mic hotkey settings, a suspend switch, and each profile's mic hotkey mode. |
 | **Tweaks** | System-wide gaming and network tweaks. See [Tweaks](#tweaks). |
@@ -180,6 +183,8 @@ Pick the inputs to control, one or more hotkeys, and a hotkey mode:
 
 ### Controller test
 
+**Enable all controllers** switches on every game controller, including ones your profiles keep disabled, and pauses the poller so nothing switches them off again. Click **Restore profile state** to put everything back. Exiting the app also puts things back.
+
 Pick a controller from the list on the **Controller Test** tab (or select one on the **Devices** tab and click **Test input**). The view shows:
 
 | Area | What it shows |
@@ -199,6 +204,78 @@ Pick a controller from the list on the **Controller Test** tab (or select one on
 - The reader starts automatically the first time you open the tab and keeps running while you switch tabs (so controllers aren't detected again each time). **Stop reader** turns it off and it stays off, even when you come back to the tab, until you click **Start reader**. It also stops when you close the manager window.
 - Controllers that the active profile has disabled won't appear. Activate a profile that uses them, or enable them on the Devices tab.
 - Keyboard and mouse keys are only collected while that option is ticked and the tab is open, and they're never saved.
+
+### Joystick IDs
+
+Windows keeps a list of up to 16 game controller IDs. ID 1 in Game Controllers (`joy.cpl`) is the first entry, and DirectInput games and older joystick APIs use the same list. If a controller's ID entry goes bad, games and `joy.cpl` stop seeing the controller. Software that reads it directly, such as the maker's configuration tool or this app's Controller Test, still works.
+
+The tab lists Windows' ID table (IDs 1-16) plus every other connected game controller, whichever profile uses it. It tests every ID and labels it:
+
+| Status | Meaning |
+|---|---|
+| **OK** | Windows can use it. Shows the axes and buttons Windows reports. |
+| **BROKEN** | The controller is connected and enabled, but Windows can't use its ID, and games don't see it. |
+| **OK - games see it (old joystick API can't use this ID)** | Games and joy.cpl see the controller through DirectInput. Only the legacy winmm joystick API can't open its ID. This is harmless for nearly all games. |
+| **NOT SEEN BY GAMES** | A connected, enabled controller that DirectInput can't see. An ID fix won't help here, so use **Diagnose**. |
+| **No ID yet** | Games can see it through DirectInput, but `joy.cpl` hasn't given it an ID yet. Opening Game Controllers usually does. |
+| **Stale** | The ID belongs to a controller that isn't connected. |
+| **Duplicate** | More IDs than connected controllers of that model. |
+| **ID CLASH** | The controller has the same saved joystick ID as another connected controller. DirectInput then shows only one of them, so it disappears from games and `joy.cpl` while the other one is connected. **Fix problems** gives it a free ID. |
+| **Disabled - but Windows still sees …** | The controller is disabled by a profile, but another interface of the same USB device is still active, so Windows still uses its ID. The row names that interface. |
+| **Reserved** | The controller is disabled by a profile, so it can't be tested. It is never changed automatically. Activate the profile that uses it to check it. |
+
+**Fixing IDs**
+
+Windows keeps joystick IDs in two places: the 16-slot list, and a `Joystick Id` value that DirectInput saves for each controller model (under `DirectInput\VID_xxxx&PID_xxxx\Calibration`). The tab checks both, and whether they agree. Diagnose shows each enabled controller's saved ID next to what the table holds at that ID, and whether games see it. If the table is out of step, **Fix problems** lines it up with the saved IDs. Moving, swapping, rebuilding and fixing update both, and each change is backed up to `.reg` files first.
+
+- **Fix problems:** first closes programs that can hold controllers open, such as JoyToKey, the VPC/Virpil software, Joystick Gremlin, x360ce, DS4Windows, SimHub, and the active profile's companion apps. It then clears broken, stale and duplicate IDs and reconnects affected controllers, including any that games can't see. Afterwards it reopens the active profile's companion apps (for example JoyToKey for a Space profile) and reports whether games can now see each controller. Other closed tools stay closed. Working IDs are left alone, and every step is listed before anything happens.
+- **Move / swap:** gives the selected controller another ID, including connected controllers that have no working ID yet. If that ID is taken, the controller holding it gets the old ID (or the first free one). Both DirectInput's saved IDs and the ID table are updated, and the result shows whether games now see each controller.
+- **Clear ID:** removes one entry, and reconnects the controller if it's present.
+- **Reset all DirectInput data:** deletes your account's whole joystick ID table, DirectInput records and per-model entries (for every controller Windows has ever seen), then reconnects the enabled controllers one at a time so Windows rebuilds everything. Controller tools are closed and your profile's apps reopened, as with Fix problems. joy.cpl calibration is lost; calibration in makers' software is not. Everything is exported to `.reg` files first.
+- **Reset cache (this controller):** deletes Windows' cached DirectInput data for that controller model so it's rebuilt. This removes any calibration made in `joy.cpl`, but calibration made in the maker's software isn't affected.
+
+- **Diagnose** (or double-click a row): checks why games can't see a controller. The DirectInput checks run in a separate helper process (`diprobe.ps1` in the app folder), so a faulty driver can't crash the app; a crash there is reported as a finding. It asks DirectInput, the same layer games and `joy.cpl` use, which controllers it can see, then tries to open the controller the way DirectInput does. It also checks HidHide's hide list, HidGuardian, filter drivers on the device and the HID class, running tools that grab or hide controllers, and DirectInput's saved settings for that model. It also lists DirectInput's instance GUIDs and each enabled controller's saved DirectInput records, and flags any GUID saved for two different controllers (DirectInput lists only one controller per GUID; **Fix problems** removes the duplicate so Windows makes a new one). It lists the device's other HID interfaces and flags when DirectInput registered one of those instead of the joystick interface (common on dashes and button boxes with several interfaces). It also reads how the controller describes itself (device type, axes and button count) and flags things DirectInput is known to skip. The report states the likely cause and can be copied.
+
+**Controllers with a second interface (dashes, button boxes)**
+
+Some devices expose a joystick interface and a second, vendor-defined interface (often used for lights or a display) under the same VID/PID. DirectInput keeps one record per model. If it registers the vendor interface, games never see the joystick. Diagnose flags this case.
+
+There are three ways to fix it:
+- **Re-register joystick:** right-click the controller in the list. Its other interfaces are switched off for a moment so Windows registers the joystick, then switched back on.
+- **Fix problems:** does the same automatically for any controller in this state.
+- **Fix joysticks hidden by a second interface on activation:** in Settings, on by default. Whenever a profile activates, its controllers are checked and re-registered if needed, before the profile's apps (such as SimHub) start.
+
+**Reset tools**
+
+- **Reconnect controllers:** switches every enabled controller off and on again, one at a time.
+- **Rebuild all IDs:** clears saved IDs held by devices that aren't connected and duplicate entries (the whole DirectInput key is backed up first), then numbers every connected controller 1, 2, 3..., enabled controllers first. It also empties the list, then brings every controller back one by one, about 2 seconds each. Controllers that a profile keeps disabled are briefly switched on so they get an ID too. Your current profile state is then put back.
+- **Remove ghost devices:** lists USB and HID devices that Windows remembers but that aren't connected, and removes the ones you tick. Anything you plug in again is set up fresh.
+- **Unplug & clean up...:** a guided full reinstall of the selected controller. Unplug it, and the window shows it as unplugged and lists every greyed-out entry Windows remembers for it (HID-compliant game controller, USB Input Device, the named device, and so on). Optionally, it also lists old entries from the same maker under another PID. Click **Clean up** to remove them, optionally clearing its joystick IDs and DirectInput cache too (backed up first). Then plug it back into the same USB port. The window notices when it's set up again, re-applies the active profile, and warns if Windows gave it a new device ID that a profile needs re-ticking for. Connected devices are never removed.
+- **Restore backup / Backups:** every change first exports the affected registry keys to `.reg` files in `%LOCALAPPDATA%\SCMonitor\Backups`. Restoring an ID list backup replaces the current list.
+
+**Notes**
+
+- Close games before making changes. Controllers disconnect briefly.
+- The list is stored per controller model (VID/PID), so two identical controllers can't be told apart or given specific IDs.
+- Moving IDs can change which controller a game calls "joystick 1". Check your bindings afterwards. Games that bind by device GUID, which most modern ones do, aren't affected.
+- [Controller order](#controller-order) changes the order devices appear in, but Windows keeps existing IDs for models it already knows. To renumber, use **Move / swap** or **Rebuild all IDs**.
+- IDs are stored per Windows account. If the app runs under a different admin account than the one you sign in with, the tab warns you, because changes would go to the wrong account.
+
+### USB ports
+
+Shows the whole USB tree:
+- **USB controllers:** each one, with how many USB devices sit on it.
+- **Hubs:** every hub below each controller, with how many devices sit beneath it.
+- **Devices:** each one with its port number. Game controllers are highlighted, and disabled ones are marked.
+
+The summary under the tree first lists each USB controller with its device count and game controllers, marking busy ones (12+ devices) and quiet ones (2 or fewer). It then gives each game controller's full path, for example `USB controller 2 > Generic USB Hub (port 4) > VPC Rudder Pedals (port 2)`, and whether it goes through a hub or plugs straight in.
+
+- **Only branches with game controllers** hides everything else.
+- **Show interfaces and HID details** adds each device's sub-entries.
+- Hover over an entry to see its device ID and location.
+- **Copy as text** copies the tree and the summary.
+
+Use it to spot game controllers sharing a busy controller or sitting behind chained hubs. Windows and games can drop controllers in those setups.
 
 ### Controller order
 
@@ -259,7 +336,10 @@ These are widely used tweaks, but results vary by system, and some (like Nagle) 
 Stored in `%LOCALAPPDATA%\SCMonitor\`:
 
 - **`profiles_config.json`:** Profiles (controller IDs and order, trigger and secondary executables, audio devices, mic hotkey settings, performance options), the main default audio devices, global mic hotkey settings, tweak backups, profile usage stats, and app settings (first-run flag, update preferences, log level, notifications). Configs from v4 and v5 load unchanged; mic hotkeys start turned off and every profile starts on **Use global**.
+- **`session.running`:** Exists while the app runs. If it's still there at the next start, the app looks up the crash in the Windows Application event log and writes the details (faulting module and error code) to the log.
+- **`diprobe.ps1`:** Helper that runs the DirectInput and joystick ID checks in a separate process, so a driver fault can't take the app down.
 - **`service_log.txt`:** Activity log, reset when it exceeds 1 MB. Each line is tagged `[INFO ]` or `[DEBUG]`. Set the level in **Settings**.
+- **`Backups\`:** `.reg` exports made before any Joystick IDs change.
 - **`ControllerProfileMonitor.ps1`:** Installed copy, created on first run. The Desktop shortcut, the startup task, and updates use this copy.
 - **`sc.png` / `sc.ico`** *(optional)*: Custom tray icon. Place it here or next to the script. Otherwise the script downloads a default icon or falls back to an embedded one.
 
