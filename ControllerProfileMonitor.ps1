@@ -36,7 +36,7 @@
 #>
 
 # Bump this before publishing a new release: running copies compare it with the published script to detect updates.
-$script:AppVersion  = '6.3.6'
+$script:AppVersion  = '6.3.7'
 $script:AppName     = 'Controller Profile Monitor'
 # Published copy of this script, used by Check for Updates (and as the install source when run via irm | iex).
 $script:RepoScriptUrl = 'https://raw.githubusercontent.com/ranalli/Hardware-Profile-Switcher/refs/heads/main/ControllerProfileMonitor.ps1'
@@ -1873,9 +1873,9 @@ try {
 }
 
 # ---------- Joystick ID probe (winmm): which of the 16 joystick IDs Windows can actually use ----------
-$script:JoyIdApiOk = $false
-try {
-    Add-Type -Language CSharp -IgnoreWarnings -ErrorAction Stop -TypeDefinition @'
+# Like the DirectInput check, this runs only in the helper process (Invoke-DiHelper), never inside the app.
+$script:JoyIdApiOk = $true
+$script:JoyIdProbeSource = @'
 using System;
 using System.Runtime.InteropServices;
 
@@ -1925,10 +1925,6 @@ public static class JoyIdProbe
     }
 }
 '@
-    $script:JoyIdApiOk = $true
-} catch {
-    $script:JoyIdApiError = $_.Exception.Message
-}
 
 # ---------- DirectInput enumeration + HID open test (what games actually see) ----------
 # This C# is NOT loaded into the app. A DirectInput driver fault would kill the whole process with no error,
@@ -2411,6 +2407,7 @@ function Restart-App([string]$ScriptPath) {
     try { $script:Mutex.ReleaseMutex() } catch { }
     try { $script:Mutex.Dispose() } catch { }
     $script:Mutex = $null
+    if ($script:SessionMarker) { Clear-SessionMarker }
     $psExe = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
     Start-Process -FilePath $psExe -WindowStyle Hidden -ArgumentList ('-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "{0}"' -f $ScriptPath)
     $script:Tray.Visible = $false
@@ -4299,7 +4296,8 @@ function Get-JoyIdRows {
         $e = $table[$slot]
         $oem = if ($e) { [string]$e.OEMName } else { '' }
         $vid = 0; $pv = 0; $axes = 0; $btns = 0
-        $r = if ($script:JoyIdApiOk) { [JoyIdProbe]::Probe($slot - 1, [ref]$vid, [ref]$pv, [ref]$axes, [ref]$btns) } else { -1 }
+        $sc = $script:SlotCache[$slot]
+        $r = if ($sc) { $axes = $sc.Axes; $btns = $sc.Buttons; $sc.Result } else { -1 }
         $found = @($games | Where-Object { ([string]$_.VidPid).ToUpperInvariant() -eq $oem })
         $enabled = @($found | Where-Object { $_.Status -eq 'Enabled' })
         if (-not $oem) {
@@ -4380,7 +4378,7 @@ function Invoke-ControllerReconnect([object[]]$Devices, [int]$DelayMs = 1500, [s
             $until = [DateTime]::UtcNow.AddMilliseconds($DelayMs)
             while ([DateTime]::UtcNow -lt $until) { [System.Windows.Forms.Application]::DoEvents(); Start-Sleep -Milliseconds 25 }
         }
-        if ($script:JoyIdApiOk) { [JoyIdProbe]::NotifyChanged() }
+        [void](Invoke-DiHelper 'notify')
         [void](Get-DirectInputVidPids -Fresh)
     } finally { Clear-Busy "$Why finished." }
 }
@@ -4597,7 +4595,7 @@ function Invoke-JoyIdRebuild {
                 [System.Windows.Forms.Application]::DoEvents()
             }
             foreach ($root in @(Get-JoyTableRoots)) { for ($s = 1; $s -le 16; $s++) { Clear-JoySlot $root $s } }
-            if ($script:JoyIdApiOk) { [JoyIdProbe]::NotifyChanged() }
+            [void](Invoke-DiHelper 'notify')
             Start-Sleep -Milliseconds 800
             $n = 0
             foreach ($d in $ordered) {
@@ -4721,6 +4719,7 @@ function Show-UnplugCleanup($Row) {
         param($hid)
         $c = $script:Cln
         $ids = @($hid | ForEach-Object { [string]$_.InstanceId })
+        Write-Log "Unplug & clean up: $($c.Name) is back ($($ids -join ', ')). Re-applying the active profile..."
         $lost = @()
         foreach ($p in @($script:Profiles | Where-Object { @($_.DeviceIds | Where-Object { $_ -match [regex]::Escape($c.VidPid) }).Count -gt 0 })) {
             $old = @($p.DeviceIds | Where-Object { $_ -match [regex]::Escape($c.VidPid) })
@@ -4737,6 +4736,7 @@ function Show-UnplugCleanup($Row) {
         Write-Log "Unplug & clean up for $($c.Name) finished: $($c.Removed) removed, $($c.Failed.Count) failed, new IDs $($ids -join ', ')."
         $c.Info.Text = $msg
         Restore-ProfileDeviceState
+        Write-Log 'Unplug & clean up: profile re-applied, rescanning devices.' 'Debug'
         Request-DeviceScan $false
     }
 
@@ -4780,7 +4780,7 @@ function Show-UnplugCleanup($Row) {
                 else { $c.Failed += "$($g.FriendlyName): $out" }
                 [System.Windows.Forms.Application]::DoEvents()
             }
-            if ($script:JoyIdApiOk) { [JoyIdProbe]::NotifyChanged() }
+            [void](Invoke-DiHelper 'notify')
         } finally {
             $script:InPoll = $was
             Clear-Busy "Removed $($c.Removed) remembered entr$(if ($c.Removed -eq 1) { 'y' } else { 'ies' })."
@@ -6216,17 +6216,26 @@ function Get-InteractiveUserWarning {
 $script:DiApiOk = $true
 $script:DiApiError = ''
 $script:DiCache = $null
+$script:SlotCache = @{}
 $script:DiCacheTime = [DateTime]::MinValue
 
 # Runs the DirectInput helper in its own PowerShell process and returns its output lines (or $null on failure)
 function Invoke-DiHelper([string]$Mode, [string]$DevicePath = '') {
     $file = Join-Path $script:AppDir 'diprobe.ps1'
-    $text = "param([string]`$Mode, [string]`$DevicePath)`r`n`$src = @'`r`n$($script:DiProbeSource)`r`n'@`r`n" + @'
-try { Add-Type -Language CSharp -IgnoreWarnings -ErrorAction Stop -TypeDefinition $src } catch { "ERR|compile: $($_.Exception.Message)"; exit 2 }
-if ($Mode -eq 'open') {
+    $text = "param([string]`$Mode, [string]`$DevicePath)`r`n`$src = @'`r`n$($script:DiProbeSource)`r`n'@`r`n`$src2 = @'`r`n$($script:JoyIdProbeSource)`r`n'@`r`n" + @'
+try { Add-Type -Language CSharp -IgnoreWarnings -ErrorAction Stop -TypeDefinition $src; Add-Type -Language CSharp -IgnoreWarnings -ErrorAction Stop -TypeDefinition $src2 } catch { "ERR|compile: $($_.Exception.Message)"; exit 2 }
+if ($Mode -eq 'notify') {
+    [JoyIdProbe]::NotifyChanged()
+    'DONE'
+} elseif ($Mode -eq 'open') {
     "OPEN|$([DiProbe]::TryOpen($DevicePath, $false))|$([DiProbe]::TryOpen($DevicePath, $true))"
     "CAPS|$([DiProbe]::ReadCaps($DevicePath))"
 } else {
+    for ($id = 0; $id -lt 16; $id++) {
+        $v = 0; $p = 0; $a = 0; $b = 0
+        $r = [JoyIdProbe]::Probe($id, [ref]$v, [ref]$p, [ref]$a, [ref]$b)
+        'SLOT|{0}|{1}|{2}|{3}' -f ($id + 1), $r, $a, $b
+    }
     foreach ($d in @([DiProbe]::Enumerate())) { 'DEV|{0:X4}|{1:X4}|{2}' -f $d.Vid, $d.Pid, $d.Product }
     if ([DiProbe]::LastError) { "ERR|$([DiProbe]::LastError)" }
     'DONE'
@@ -6254,6 +6263,7 @@ if ($Mode -eq 'open') {
         $proc.Dispose()
         $err = @($lines | Where-Object { $_ -like 'ERR|*' } | ForEach-Object { $_.Substring(4) })
         if ($Mode -ne 'open' -and -not ($lines -contains 'DONE')) {
+            if ($Mode -eq 'notify') { return $null }
             $script:DiApiError = if ($err.Count) { $err -join '; ' } else { "the DirectInput check helper crashed (exit code 0x{0:X8})" -f $code }
             Write-Log "DirectInput check failed: $($script:DiApiError)"
             return $null
@@ -6272,8 +6282,14 @@ if ($Mode -eq 'open') {
 function Get-DirectInputVidPids([switch]$Fresh) {
     if (-not $Fresh -and $null -ne $script:DiCache -and ([DateTime]::UtcNow - $script:DiCacheTime).TotalSeconds -lt 5) { return ,$script:DiCache }
     $lines = Invoke-DiHelper 'enum'
-    if ($null -eq $lines) { $script:DiCache = $null; return $null }
+    if ($null -eq $lines) { $script:DiCache = $null; $script:SlotCache = @{}; return $null }
     $list = @($lines | Where-Object { $_ -like 'DEV|*' } | ForEach-Object { $x = $_ -split '\|'; "VID_$($x[1])&PID_$($x[2])" })
+    $slots = @{}
+    foreach ($l in @($lines | Where-Object { $_ -like 'SLOT|*' })) {
+        $x = $l -split '\|'
+        $slots[[int]$x[1]] = @{ Result = [int]$x[2]; Axes = [int]$x[3]; Buttons = [int]$x[4] }
+    }
+    $script:SlotCache = $slots
     $script:DiCache = $list
     $script:DiCacheTime = [DateTime]::UtcNow
     return ,$list
@@ -6504,7 +6520,7 @@ function Fill-JoyIdList {
     $warn = @($rows | Where-Object { $_.Kind -in @('Stale', 'Duplicate') })
     $res = @($rows | Where-Object { $_.Kind -eq 'Reserved' })
     $lines = @()
-    if (-not $script:JoyIdApiOk) { $lines += "Windows' joystick check couldn't be loaded, so IDs are listed without testing them." }
+    if ($script:SlotCache.Count -eq 0) { $lines += "Windows' joystick check couldn't run, so IDs are listed without testing them." }
     if ($script:DiApiError) { $lines += "DirectInput check failed: $($script:DiApiError)." }
     $badNames = (@($bad | ForEach-Object { $_.Name }) | Select-Object -Unique) -join ', '
     if (@($bad | Where-Object { $_.Kind -eq 'Broken' }).Count -gt 0) { $lines += "Controller(s) with a broken ID: $badNames. Click Fix problems." }
@@ -8326,6 +8342,41 @@ $script:Timer.Add_Tick({
     finally { $script:InPoll = $false }
 })
 
+# ---------- Crash check: did the last session end without exiting normally? ----------
+$script:SessionMarker = Join-Path $script:AppDir 'session.running'
+function Test-PreviousCrash {
+    if (-not (Test-Path -LiteralPath $script:SessionMarker)) { return }
+    try {
+        $m = (Get-Content -LiteralPath $script:SessionMarker -Raw -ErrorAction Stop) -split '\|'
+        $oldPid = [int]$m[0]
+        $since = [DateTime]::Parse($m[1], [Globalization.CultureInfo]::InvariantCulture)
+        $hexPid = '0x{0:x}' -f $oldPid
+        $events = @(Get-WinEvent -FilterHashtable @{ LogName = 'Application'; Id = @(1000, 1026); StartTime = $since } -ErrorAction SilentlyContinue |
+            Where-Object { $_.Message -match 'powershell' -and ($_.Message -match "(?i)$hexPid\b" -or $_.Message -match "\b$oldPid\b") } | Select-Object -First 2)
+        if ($events.Count -eq 0) {
+            Write-Log "The previous session (started $($since.ToString('yyyy-MM-dd HH:mm:ss'))) closed without exiting normally. Windows recorded no error for it (it may have been ended from Task Manager or by a shutdown)."
+        } else {
+            foreach ($ev in $events) {
+                $body = (@($ev.Message -split "`r?`n" | Where-Object { $_.Trim() }) | Select-Object -First 14) -join ' | '
+                Write-Log "The previous session crashed at $($ev.TimeCreated.ToString('yyyy-MM-dd HH:mm:ss')) (Windows event $($ev.Id)): $body"
+            }
+        }
+    } catch { Write-Log "Couldn't check how the previous session ended: $($_.Exception.Message)" 'Debug' }
+}
+# Removes the marker only if it belongs to this process (a restarted copy writes its own)
+function Clear-SessionMarker {
+    try {
+        if (-not (Test-Path -LiteralPath $script:SessionMarker)) { return }
+        $owner = ((Get-Content -LiteralPath $script:SessionMarker -Raw) -split '\|')[0]
+        if ([int]$owner -eq $PID) { Remove-Item -LiteralPath $script:SessionMarker -Force -ErrorAction SilentlyContinue }
+    } catch { }
+}
+Test-PreviousCrash
+try { Set-Content -LiteralPath $script:SessionMarker -Value ("{0}|{1}" -f $PID, (Get-Date).ToString('o', [Globalization.CultureInfo]::InvariantCulture)) -ErrorAction Stop } catch { }
+try { [System.Windows.Forms.Application]::SetUnhandledExceptionMode([System.Windows.Forms.UnhandledExceptionMode]::CatchException) } catch { }
+[System.Windows.Forms.Application]::add_ThreadException({ param($s, $e) Write-Log "Unhandled UI error: $($e.Exception.GetType().Name): $($e.Exception.Message) | $($e.Exception.StackTrace -replace '\r?\n', ' ')" })
+[AppDomain]::CurrentDomain.add_UnhandledException({ param($s, $e) Write-Log "Fatal error: $($e.ExceptionObject)" })
+
 Write-Log "Started v$($script:AppVersion). $($script:Profiles.Count) profile(s). Log level: $($script:AppSettings.LogLevel)."
 Write-Log "Environment: PowerShell $($PSVersionTable.PSVersion), $([Environment]::OSVersion.VersionString), script: $(if ($script:SourceScriptPath) { $script:SourceScriptPath } else { '(in memory)' })" 'Debug'
 Write-Log 'Dynamic Poller Engine Started Successfully.' 'Debug'
@@ -8351,5 +8402,6 @@ try {
     Apply-ProfileState -TargetProfileName ''
     try { [PushToTalk]::Shutdown() } catch { }
     try { $script:Mutex.ReleaseMutex() } catch { }
+    Clear-SessionMarker
     Write-Log 'Exited.'
 }
