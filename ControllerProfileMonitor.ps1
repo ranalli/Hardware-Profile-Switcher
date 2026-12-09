@@ -36,7 +36,7 @@
 #>
 
 # Bump this before publishing a new release: running copies compare it with the published script to detect updates.
-$script:AppVersion  = '6.3.1'
+$script:AppVersion  = '6.3.2'
 $script:AppName     = 'Controller Profile Monitor'
 # Published copy of this script, used by Check for Updates (and as the install source when run via irm | iex).
 $script:RepoScriptUrl = 'https://raw.githubusercontent.com/ranalli/Hardware-Profile-Switcher/refs/heads/main/ControllerProfileMonitor.ps1'
@@ -4379,14 +4379,81 @@ function Clear-JoySlotFromUi([int]$Slot) {
     }
 }
 
+# ---------- Programs that hold or hide controllers (closed during repairs, profile apps relaunched after) ----------
+# Process names (regex, case-insensitive) of tools that commonly open controllers exclusively or remap them
+$script:ControllerGrabberPattern = '^(JoyToKey.*|VPC.*|Virpil.*|.*Joystick.?Gremlin.*|vJoyConf.*|vJoyList|x360ce.*|DS4Windows|UCR|FreePIE.*|HidHideClient|TARGETGUI|TARGET Script Editor|ThrustmasterTARGET.*|SimHub.*|AntiMicroX|JoystickCurves|Opentrack)$'
+
+function Get-ActiveProfileObject {
+    if (-not $script:ActiveProfileName) { return $null }
+    return ($script:Profiles | Where-Object { $_.Name -eq $script:ActiveProfileName } | Select-Object -First 1)
+}
+
+# Running programs that may hold controllers: known tools plus the active profile's companion apps
+function Get-ControllerGrabberProcesses {
+    $names = @{}
+    $prof = Get-ActiveProfileObject
+    if ($prof) {
+        foreach ($exe in @($prof.SecondaryExes | Where-Object { $_ })) { $names[[System.IO.Path]::GetFileNameWithoutExtension($exe).ToLowerInvariant()] = $true }
+    }
+    $self = $PID
+    $list = @(Get-Process -ErrorAction SilentlyContinue | Where-Object {
+        $_.Id -ne $self -and ($_.ProcessName -match $script:ControllerGrabberPattern -or $names.ContainsKey($_.ProcessName.ToLowerInvariant()))
+    })
+    $out = @()
+    foreach ($g in @($list | Group-Object ProcessName)) {
+        $p = $g.Group[0]
+        $path = ''
+        try { $path = [string]$p.Path } catch { }
+        $isProfileApp = $names.ContainsKey($p.ProcessName.ToLowerInvariant())
+        $title = $p.ProcessName
+        try { if ($p.MainModule.FileVersionInfo.FileDescription) { $title = "$($p.MainModule.FileVersionInfo.FileDescription) ($($p.ProcessName))" } } catch { }
+        $out += [pscustomobject]@{ Name = $p.ProcessName; Title = $title; Path = $path; ProfileApp = $isProfileApp; Ids = @($g.Group | ForEach-Object { $_.Id }) }
+    }
+    return $out
+}
+
+# Closes them politely (window close), then forcefully after a short wait
+function Close-ControllerGrabbers([object[]]$Apps) {
+    foreach ($a in @($Apps)) {
+        foreach ($procId in $a.Ids) {
+            try { $p = Get-Process -Id $procId -ErrorAction Stop; if ($p.MainWindowHandle -ne [IntPtr]::Zero) { [void]$p.CloseMainWindow() } } catch { }
+        }
+    }
+    $until = [DateTime]::UtcNow.AddSeconds(3)
+    while ([DateTime]::UtcNow -lt $until) {
+        $left = @($Apps | ForEach-Object { $_.Ids } | Where-Object { Get-Process -Id $_ -ErrorAction SilentlyContinue })
+        if ($left.Count -eq 0) { break }
+        [System.Windows.Forms.Application]::DoEvents(); Start-Sleep -Milliseconds 100
+    }
+    foreach ($a in @($Apps)) {
+        foreach ($procId in $a.Ids) { Stop-Process -Id $procId -Force -ErrorAction SilentlyContinue }
+        Write-Log "Joystick IDs: closed '$($a.Name)' before the repair."
+    }
+    Start-Sleep -Milliseconds 500
+}
+
+# Relaunches the active profile's companion apps (only those that were closed and aren't running again)
+function Restore-ControllerGrabbers([object[]]$Apps) {
+    $prof = Get-ActiveProfileObject
+    $reopened = @()
+    if ($prof) {
+        $closedProfileApps = @($Apps | Where-Object { $_.ProfileApp })
+        if ($closedProfileApps.Count) {
+            Start-SecondaryAppsForProfile $prof
+            $reopened = @($closedProfileApps | ForEach-Object { $_.Name })
+        }
+    }
+    return $reopened
+}
+
 # Automatic repair: clear broken / stale / duplicate IDs, then reconnect controllers that need an ID
 function Invoke-JoyIdFix {
     $rows = @(Get-JoyIdRows)
     $clear = @($rows | Where-Object { $_.Slot -gt 0 -and $_.Kind -in @('Broken', 'Stale', 'Duplicate') })
-    $missing = @()
-    if ($clear.Count -eq 0) {
-        $msg = 'Nothing for Fix problems to repair.'
-        if (@($rows | Where-Object { $_.Kind -eq 'Missing' }).Count -gt 0) { $msg += "`n`nA controller isn't seen by games, but its ID isn't the cause. Select it and click Diagnose." }
+    $missing = @($rows | Where-Object { $_.Kind -eq 'Missing' })
+    $apps = @(Get-ControllerGrabberProcesses)
+    if ($clear.Count -eq 0 -and $missing.Count -eq 0) {
+        $msg = 'No problems found.'
         if (@($rows | Where-Object { $_.Kind -eq 'Reserved' }).Count -gt 0) {
             $msg += "`n`nSome IDs belong to controllers that a profile has disabled, so they can't be checked right now. Activate the profile that uses them, then check again."
         }
@@ -4394,18 +4461,46 @@ function Invoke-JoyIdFix {
         return
     }
     $plan = @()
+    foreach ($a in $apps) { $plan += "Close $($a.Title)$(if ($a.ProfileApp) { ' (reopened afterwards)' })" }
     foreach ($r in $clear) { $plan += "Clear ID $($r.Slot): $($r.Name) - $($r.Kind.ToLower())" }
     $reconnect = @()
     foreach ($r in @($clear | Where-Object { $_.Kind -eq 'Broken' }) + $missing) { $reconnect += @($r.Devices | Where-Object { $_.Status -eq 'Enabled' }) }
     $reconnect = @($reconnect | Sort-Object InstanceId -Unique)
-    foreach ($d in $reconnect) { $plan += "Reconnect $($d.ActualProductName) so Windows gives it a fresh ID" }
-    if (-not (Confirm-Action 'Fix joystick IDs' "These changes will be made:`n`n- $($plan -join "`n- ")`n`nWorking IDs are left alone. A backup is saved first.")) { return }
+    foreach ($d in $reconnect) { $plan += "Reconnect $($d.ActualProductName) so Windows registers it again" }
+    $plan += 'Check again whether games can see every controller'
+    if (-not (Confirm-Action 'Fix joystick IDs' "These steps will run:`n`n- $($plan -join "`n- ")`n`nClose any game first. Working IDs are left alone. A backup is saved first.")) { return }
     [void](Backup-JoyRegistry 'fix' @($clear | ForEach-Object { $_.VidPid } | Select-Object -Unique))
+    $state = @{ Reopened = @() }
     Invoke-WithPollerHeld {
-        foreach ($root in @(Get-JoyTableRoots)) { foreach ($r in $clear) { Clear-JoySlot $root $r.Slot } }
-        Write-Log "Joystick IDs: fix cleared $($clear.Count) ID(s) and reconnects $($reconnect.Count) controller(s)."
-        Invoke-ControllerReconnect $reconnect 1500 'Re-registering controllers'
+        try {
+            if ($apps.Count) {
+                Set-Busy "Closing $($apps.Count) program(s) that can hold controllers..."
+                try { Close-ControllerGrabbers $apps } finally { Clear-Busy }
+            }
+            foreach ($root in @(Get-JoyTableRoots)) { foreach ($r in $clear) { Clear-JoySlot $root $r.Slot } }
+            Write-Log "Joystick IDs: fix closed $($apps.Count) program(s), cleared $($clear.Count) ID(s) and reconnects $($reconnect.Count) controller(s)."
+            Invoke-ControllerReconnect $reconnect 1500 'Re-registering controllers'
+        } finally {
+            # Relaunch the profile's companion apps even if the repair failed part-way
+            if ($apps.Count) { $state.Reopened = @(Restore-ControllerGrabbers $apps) }
+        }
     }
+
+    # Report: does DirectInput see the controllers now?
+    $di = Get-DirectInputVidPids
+    $lines = @()
+    if ($null -ne $di) {
+        foreach ($d in $reconnect) {
+            $ok = @($di | Where-Object { $_ -eq ([string]$d.VidPid).ToUpperInvariant() }).Count -gt 0
+            $lines += "$($d.ActualProductName): $(if ($ok) { 'games can see it now' } else { 'games still can''t see it' })"
+        }
+    }
+    $closedOnly = @($apps | Where-Object { -not $_.ProfileApp } | ForEach-Object { $_.Title })
+    $reopened = @($state.Reopened)
+    if ($reopened.Count) { $lines += "Reopened: $($reopened -join ', ')" }
+    if ($closedOnly.Count) { $lines += "Left closed (open again if you need it): $($closedOnly -join ', ')" }
+    if (@($lines | Where-Object { $_ -match "still can't" }).Count) { $lines += "`nSelect the controller and click Diagnose to find what is still blocking it." }
+    if ($lines.Count) { [void][System.Windows.Forms.MessageBox]::Show(($lines -join "`n"), "$($script:AppName) - Fix finished") }
 }
 
 # Full rebuild: empty the table, then bring every controller back one by one in the current ID order
@@ -6072,7 +6167,7 @@ function Fill-JoyIdList {
     if (-not $script:JoyIdApiOk) { $lines += "Windows' joystick check couldn't be loaded, so IDs are listed without testing them." }
     $badNames = (@($bad | ForEach-Object { $_.Name }) | Select-Object -Unique) -join ', '
     if (@($bad | Where-Object { $_.Kind -eq 'Broken' }).Count -gt 0) { $lines += "Controller(s) with a broken ID: $badNames. Click Fix problems." }
-    elseif ($bad.Count -gt 0) { $lines += "Games can't see: $badNames. Fix problems already can't help here: select it and click Diagnose to find what is blocking it." }
+    elseif ($bad.Count -gt 0) { $lines += "Games can't see: $badNames. Click Fix problems (it closes tools such as JoyToKey and the VPC software, reconnects the controller, then reopens your profile's apps). If that doesn't help, click Diagnose." }
     $noid = @($rows | Where-Object { $_.Kind -eq 'NoIdOk' })
     if ($noid.Count -gt 0) { $lines += "$((@($noid | ForEach-Object { $_.Name })) -join ', ') can be seen by games but has no joy.cpl ID yet. Opening Game Controllers usually assigns one." }
     if ($warn.Count -gt 0) { $lines += "$($warn.Count) leftover ID(s) for controllers that aren't connected or are listed twice. Fix problems clears them." }
@@ -6080,7 +6175,7 @@ function Fill-JoyIdList {
     if ($lines.Count -eq 0) { $lines += 'No problems found. Every connected controller has a working ID.' }
     $ui.IdProblems.Text = $lines -join "`n"
     $ui.IdProblems.ForeColor = if ($bad.Count -gt 0) { $script:Theme.Bad } elseif ($warn.Count -gt 0) { $script:Theme.Warn } else { $script:Theme.Ok }
-    $ui.BtnIdFix.Enabled = (@($bad | Where-Object { $_.Kind -eq 'Broken' }).Count + $warn.Count) -gt 0
+    $ui.BtnIdFix.Enabled = ($bad.Count + $warn.Count) -gt 0
     Update-JoyIdButtons
 }
 
