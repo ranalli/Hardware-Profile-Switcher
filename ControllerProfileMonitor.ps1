@@ -36,7 +36,7 @@
 #>
 
 # Bump this before publishing a new release: running copies compare it with the published script to detect updates.
-$script:AppVersion  = '6.5.3'
+$script:AppVersion  = '6.5.4'
 $script:AppName     = 'Controller Profile Monitor'
 # Published copy of this script, used by Check for Updates (and as the install source when run via irm | iex).
 $script:RepoScriptUrl = 'https://raw.githubusercontent.com/ranalli/Hardware-Profile-Switcher/refs/heads/main/ControllerProfileMonitor.ps1'
@@ -7086,6 +7086,32 @@ function Invoke-ControllerDiagnosis($Row) {
             $recs = @(Get-DiModelRecords $m)
             if ($recs.Count -eq 0) { $out.Add("  $m : (none)"); continue }
             foreach ($rc in $recs) { $out.Add("  $m  $($rc.Where)  $($rc.Name) = $($rc.Value)") }
+        }
+        # Is THIS interface the one DirectInput registered for the model, or another interface of the same device?
+        if ($d) {
+            $myTail = ([string]$d.InstanceId -split '\\')[-1].ToUpperInvariant()
+            $regTails = @(Get-DiModelRecords $vp | Where-Object { $_.Where -eq 'DeviceInstances' } | ForEach-Object { ([string]$_.Name).ToUpperInvariant() })
+            $script:PnpIfaceCache = $null
+            $others = @(Get-OtherActiveInterfaces $vp @([string]$d.InstanceId))
+            $allIf = @(Get-PnpDevice -ErrorAction SilentlyContinue | Where-Object { $_.Present -and $_.InstanceId -like 'HID\*' -and $_.InstanceId.ToUpperInvariant().Contains($vp) -and $_.InstanceId -ne $d.InstanceId })
+            if ($allIf.Count) {
+                $out.Add("Other HID interfaces of this device:")
+                foreach ($o in $allIf) {
+                    $tail = ($o.InstanceId -split '\\')[-1].ToUpperInvariant()
+                    $mark = if ($regTails -contains $tail) { '  <- registered with DirectInput for this model' } else { '' }
+                    $out.Add("  $($o.FriendlyName) [$($o.Status)]  $($o.InstanceId)$mark")
+                }
+            }
+            if ($regTails.Count -and $regTails -notcontains $myTail) {
+                $wrong = @($allIf | Where-Object { $regTails -contains (($_.InstanceId -split '\\')[-1].ToUpperInvariant()) })
+                if ($wrong.Count) {
+                    $out.Add("[PROBLEM] DirectInput registered another interface of this device ($($wrong[0].InstanceId)) instead of its joystick interface.")
+                    $causes.Insert(0, "Two HID interfaces of this device share its VID/PID, and DirectInput registered the other one ($($wrong[0].FriendlyName)) instead of the joystick. Disable that interface (Devices tab: tick Show all USB HID devices, select it, click Disable), then click Reconnect controllers. If the device loses a feature (lights, display), re-enable it.")
+                } else {
+                    $out.Add("[!] DirectInput's record for this model lists instance(s) $($regTails -join ', '), not this one ($myTail).")
+                }
+            }
+            $out.Add('')
         }
         $gc = @(Get-DiGuidClashes)
         foreach ($g in $gc) {
