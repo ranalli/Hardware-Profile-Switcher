@@ -2,10 +2,11 @@
 
 A lightweight Windows system tray utility that automatically manages custom HID game controller profiles (such as VIRPIL, Simucube, or Heusinkveld setups), companion apps (such as **JoyToKey**, **SimHub**, or **VoiceAttack**), Windows default audio devices, and microphone hotkeys based on which trigger executables are running.
 
-**Current version: 6.1.7**
+**Current version: 6.2.0**
 
 ## Features
 
+- **Dashboard (new in 6.2):** The manager opens on a status overview: active profile, controllers, mic hotkeys, power plan and tweaks, audio, per-profile usage stats, recent activity, and quick actions.
 - **Manager window (new in 6.1):** One window to create and manage everything, with tabs for Profiles, Devices, Audio, Mic Hotkeys, Tweaks, and Log. Device scans run in the background with progress bars, so the window stays responsive.
 - **Controller order (new in 6.1):** A profile can re-enable its controllers one at a time in an order you choose when it activates. Games and `joy.cpl` generally number controllers in the order they appear, so this keeps your stick, throttle, and pedals in the same slots.
 - **Per-profile performance options (new in 6.1):** While a profile is active: switch power plan, turn off USB selective suspend, turn off mouse acceleration, flush DNS, raise the game's process priority, and close background apps (restarting them afterwards). Everything is put back when the profile ends.
@@ -74,6 +75,7 @@ The header shows the active profile and the mic state, with **Pause poller** and
 
 | Tab | What it's for |
 |---|---|
+| **Dashboard** | Everything at a glance, plus quick actions. See [Dashboard](#dashboard). |
 | **Profiles** | Create, duplicate, rename, delete, reorder, import and export profiles, or activate one manually. The profile nearest the top wins when several trigger programs run. Each profile has four pages, described below. |
 | **Devices** | All connected game controllers (optionally every USB HID device) with status, VID/PID, and which profiles use them. Enable or disable devices, copy instance IDs, open Game Controllers (`joy.cpl`) or Device Manager, or click **Test input** to open the selected device in the Controller Test tab. |
 | **Controller Test** | Live diagnostics for one controller at a time. See [Controller test](#controller-test). |
@@ -81,6 +83,23 @@ The header shows the active profile and the mic state, with **Pause poller** and
 | **Mic Hotkeys** | A large LIVE / MUTED / OFF indicator, the global mic hotkey settings, a suspend switch, and each profile's mic hotkey mode. |
 | **Tweaks** | System-wide gaming and network tweaks. See [Tweaks](#tweaks). |
 | **Log** | The last 500 lines of the log, refreshed automatically, with the log level and a Clear button. |
+
+### Dashboard
+
+The first tab, refreshed every 1.5 seconds while it's open.
+
+| Area | What it shows |
+|---|---|
+| **Active profile** | The active profile, whether it's manual or automatic (and which program triggered it), how long it has been active, and how many profile switches happened this session. Turns orange while the poller is paused. |
+| **Controllers** | How many game controllers are enabled out of those connected, how many the profiles use, and any profile controllers that aren't connected. |
+| **Mic hotkeys** | LIVE / MUTED / Off, with the current mode and where the settings come from. |
+| **Power and tweaks** | The current power plan, which performance changes the active profile has made, how many system tweaks this app applied, and the last update check result. |
+| **Audio** | The output and input Windows should be using right now. |
+| **Quick actions** | Activate any profile manually (or release it), pause or resume the poller, rescan devices, open the Controller Test, and check for updates. |
+| **Profiles table** | Each profile's status (Active, Active (manual), Trigger running, or Idle), controllers connected, which trigger programs are running, how many times it has been activated, total time active, and when it was last active. Double-click a row to open that profile. |
+| **Recent activity** | The latest Info-level log entries, newest first. |
+
+Activation counts and time active are saved in `profiles_config.json`, so they add up across sessions. They follow a profile when you rename it.
 
 #### Profile pages
 
@@ -172,6 +191,7 @@ Pick a controller from the list on the **Controller Test** tab (or select one on
 | **Button grid** | Every button the device reports, with no 32-button limit. Blue means held now, green means pressed at least once, and a counter shows how many you've tested. |
 | **Input events** | A timestamped list of button presses, releases, hat moves and connects/disconnects. Optionally it also lists keyboard and mouse keys, which helps when testing macro or JoyToKey mappings. **Copy events** puts the list on the clipboard. |
 
+- If the profile picked for **Display all joystick axes enabled for this profile** isn't active, its controllers are disabled and can't be read. An **Activate '*profile*'** button appears next to the picker. It switches the profile on manually, so its controllers are enabled and appear in the view as Windows brings them up. While it's on manually, the button changes to **Release '*profile*'**.
 - **Display all joystick axes enabled for this profile** shows every controller the chosen profile uses in one scrolling view, in the profile's controller order. Each controller gets compact axis bars (two columns on wide windows), its hats and its button grid. The event list then shows only input from those controllers. Pick **(Active profile)** to follow whichever profile is active, or pick a specific profile. Controllers that aren't sending input (unplugged or disabled) are listed at the top.
 - **Reset min/max** clears the range reached, the jitter readings and the tested buttons (for every shown controller in the all-controllers view).
 - **Rumble test** runs both motors for 0.8 s on Xbox-style (XInput) controllers.
@@ -238,7 +258,7 @@ These are widely used tweaks, but results vary by system, and some (like Nagle) 
 
 Stored in `%LOCALAPPDATA%\SCMonitor\`:
 
-- **`profiles_config.json`:** Profiles (controller IDs and order, trigger and secondary executables, audio devices, mic hotkey settings, performance options), the main default audio devices, global mic hotkey settings, tweak backups, and app settings (first-run flag, update preferences, log level, notifications). Configs from v4 and v5 load unchanged; mic hotkeys start turned off and every profile starts on **Use global**.
+- **`profiles_config.json`:** Profiles (controller IDs and order, trigger and secondary executables, audio devices, mic hotkey settings, performance options), the main default audio devices, global mic hotkey settings, tweak backups, profile usage stats, and app settings (first-run flag, update preferences, log level, notifications). Configs from v4 and v5 load unchanged; mic hotkeys start turned off and every profile starts on **Use global**.
 - **`service_log.txt`:** Activity log, reset when it exceeds 1 MB. Each line is tagged `[INFO ]` or `[DEBUG]`. Set the level in **Settings**.
 - **`ControllerProfileMonitor.ps1`:** Installed copy, created on first run. The Desktop shortcut, the startup task, and updates use this copy.
 - **`sc.png` / `sc.ico`** *(optional)*: Custom tray icon. Place it here or next to the script. Otherwise the script downloads a default icon or falls back to an embedded one.
