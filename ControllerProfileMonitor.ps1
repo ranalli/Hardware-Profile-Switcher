@@ -36,7 +36,7 @@
 #>
 
 # Bump this before publishing a new release: running copies compare it with the published script to detect updates.
-$script:AppVersion  = '6.6.3'
+$script:AppVersion  = '6.7.0'
 $script:AppName     = 'Controller Profile Monitor'
 # Published copy of this script, used by Check for Updates (and as the install source when run via irm | iex).
 $script:RepoScriptUrl = 'https://raw.githubusercontent.com/ranalli/Hardware-Profile-Switcher/refs/heads/main/ControllerProfileMonitor.ps1'
@@ -5308,6 +5308,106 @@ function Reset-AllDirectInputData {
     [void][System.Windows.Forms.MessageBox]::Show(($lines -join "`n"), "$($script:AppName) - Reset finished")
 }
 
+# ---------- Repair & reboot: everything that fixed hidden controllers, in one go ----------
+# For each enabled controller games can't see: close controller tools, remove its leftover (ghost) device entries,
+# reset Windows' cached data for the model (DirectInput record, OEM entry incl. OEMData flags, ID-table slots),
+# reconnect it, then offer a restart (some of this data is only reloaded at sign-in).
+function Invoke-FullControllerRepair {
+    $rows = @(Get-JoyIdRows)
+    $targets = @()
+    foreach ($r in @($rows | Where-Object { $_.Kind -in @('Broken', 'Missing', 'Clash') })) {
+        foreach ($d in @($r.Devices | Where-Object { $_.Status -eq 'Enabled' })) { $targets += $d }
+    }
+    $targets = @($targets | Sort-Object InstanceId -Unique)
+    if ($targets.Count -eq 0) {
+        [void][System.Windows.Forms.MessageBox]::Show("Games can already see every enabled controller.`n`nIf a controller is missing, activate the profile that uses it (or click Enable all controllers on the Controller Test tab) so it can be checked, then try again.", "$($script:AppName) - Repair")
+        return
+    }
+    $vps = @($targets | ForEach-Object { ([string]$_.VidPid).ToUpperInvariant() } | Where-Object { $_ } | Select-Object -Unique)
+    $ghosts = @()
+    Set-Busy 'Looking for leftover device entries...'
+    try {
+        $ghosts = @(Get-PnpDevice -ErrorAction SilentlyContinue | Where-Object {
+            -not $_.Present -and $_.InstanceId -match '^(USB|HID)\\' -and $(foreach ($vp in $vps) { if ($_.InstanceId.ToUpperInvariant().Contains($vp)) { $true; break } })
+        })
+    } finally { Clear-Busy }
+    $apps = @(Get-ControllerGrabberProcesses)
+
+    $plan = @()
+    if ($apps.Count) { $plan += "Close: $((@($apps | ForEach-Object { $_.Name })) -join ', ') (reopened afterwards if you don't restart)" }
+    foreach ($d in $targets) {
+        $vp = ([string]$d.VidPid).ToUpperInvariant()
+        $g = @($ghosts | Where-Object { $_.InstanceId.ToUpperInvariant().Contains($vp) }).Count
+        $plan += "$($d.ActualProductName): $(if ($g) { "remove $g leftover entr$(if ($g -eq 1) { 'y' } else { 'ies' }) from old ports, " })reset Windows' saved data for it (DirectInput record, OEM settings, joystick ID slots), then reconnect it"
+    }
+    $text = "Repair the controllers games can't see?`n`n- $($plan -join "`n- ")`n`nCalibration made in Game Controllers (joy.cpl) for these controllers is reset; calibration in the makers' own software is not. Everything is backed up first. Close any game before continuing.`n`nYou'll be asked whether to restart Windows at the end."
+    if (-not (Confirm-Action 'Repair controllers' $text)) { return }
+
+    [void](Backup-JoyRegistry 'repair' $vps)
+    Write-Log "Repair: starting for $((@($targets | ForEach-Object { $_.ActualProductName })) -join ', ')."
+    $state = @{ Removed = 0 }
+    Invoke-WithPollerHeld {
+        if ($apps.Count) { Set-Busy 'Closing controller tools...'; try { Close-ControllerGrabbers $apps } finally { Clear-Busy } }
+        Set-Busy 'Repairing controllers...'
+        try {
+            # 1. Leftover device entries from old ports
+            foreach ($gh in $ghosts) {
+                $script:UI.StatusText.Text = "Removing leftover entry: $($gh.FriendlyName)"
+                & pnputil.exe /remove-device "$($gh.InstanceId)" 2>&1 | Out-Null
+                if ($LASTEXITCODE -eq 0) { $state.Removed++ }
+                [System.Windows.Forms.Application]::DoEvents()
+            }
+            # 2. Windows' saved data for each model (OEMData flags included), and its ID-table slots
+            foreach ($d in $targets) { Disable-PnpDevice -InstanceId ([string]$d.InstanceId) -Confirm:$false -ErrorAction SilentlyContinue }
+            foreach ($vp in $vps) {
+                foreach ($loc in @(@('HKCU', "$($script:JoyPropsBase)\DirectInput\$vp"), @('HKCU', "$($script:JoyPropsBase)\Joystick\OEM\$vp"), @('HKLM', "$($script:JoyPropsBase)\Joystick\OEM\$vp"))) {
+                    try { (Get-RegHive $loc[0]).DeleteSubKeyTree($loc[1], $false) } catch { Write-Log "Repair: couldn't remove $($loc[0])\$($loc[1]): $($_.Exception.Message)" }
+                }
+                foreach ($root in @(Get-JoyTableRoots)) {
+                    $t = Read-JoyTable $root
+                    foreach ($slot in @($t.Keys)) { if ($t[$slot].OEMName -eq $vp) { Clear-JoySlot $root $slot } }
+                }
+            }
+            Write-Log "Repair: removed $($state.Removed) leftover entr$(if ($state.Removed -eq 1) { 'y' } else { 'ies' }) and reset saved data for $($vps -join ', ')."
+            & pnputil.exe /scan-devices 2>&1 | Out-Null
+            Start-Sleep -Milliseconds 800
+            # 3. Bring them back one at a time
+            $n = 0
+            foreach ($d in $targets) {
+                $n++
+                $script:UI.StatusText.Text = "Reconnecting ($n of $($targets.Count)): $($d.ActualProductName)"
+                Enable-PnpDevice -InstanceId ([string]$d.InstanceId) -Confirm:$false -ErrorAction SilentlyContinue
+                $until = [DateTime]::UtcNow.AddMilliseconds(2500)
+                while ([DateTime]::UtcNow -lt $until) { [System.Windows.Forms.Application]::DoEvents(); Start-Sleep -Milliseconds 25 }
+                # A second interface of the same device (e.g. a dash's LED interface) must not take the joystick's place
+                try { if (Test-WrongDiInterface ([string]$d.InstanceId)) { [void](Invoke-JoystickReRegister ([string]$d.InstanceId) ([string]$d.ActualProductName)) } } catch { }
+            }
+            [void](Invoke-DiHelper 'notify')
+        } finally { Clear-Busy 'Repair finished.' }
+    }
+
+    $di = Get-DirectInputVidPids -Fresh
+    $lines = @()
+    foreach ($d in $targets) {
+        $ok = ($null -ne $di -and @($di | Where-Object { $_ -eq ([string]$d.VidPid).ToUpperInvariant() }).Count -gt 0)
+        $lines += "$($d.ActualProductName): $(if ($ok) { 'games see it now' } else { 'not seen yet (a restart usually finishes the job)' })"
+    }
+    Write-Log "Repair finished: $($lines -join ' | ')"
+
+    $ask = "Repair finished.`n`n$($lines -join "`n")`n`nSome of Windows' controller data is only reloaded at startup. Restart Windows now?`n`nSave your work in other programs before choosing Yes."
+    $ans = [System.Windows.Forms.MessageBox]::Show($ask, "$($script:AppName) - Restart Windows?", [System.Windows.Forms.MessageBoxButtons]::YesNo, [System.Windows.Forms.MessageBoxIcon]::Question, [System.Windows.Forms.MessageBoxDefaultButton]::Button1)
+    if ($ans -eq [System.Windows.Forms.DialogResult]::Yes) {
+        Write-Log 'Repair: restarting Windows at the user''s request.'
+        try { Save-Config } catch { }
+        & shutdown.exe /r /t 5 /c "$($script:AppName): restarting to finish the controller repair." 2>&1 | Out-Null
+        if ($LASTEXITCODE -ne 0) { try { Restart-Computer -Force -ErrorAction Stop } catch { [void][System.Windows.Forms.MessageBox]::Show("Couldn't restart automatically: $($_.Exception.Message)`nPlease restart Windows yourself.", $script:AppName) } }
+        return
+    }
+    # Not restarting: put the profile's apps back
+    if ($apps.Count) { [void](Restore-ControllerGrabbers $apps) }
+    Write-Log 'Repair: restart postponed by the user.'
+}
+
 # Lists USB / HID devices Windows remembers but that aren't connected, and removes the ones you tick
 # ---------- Unplug & clean up: remove every remembered entry of one controller, then plug it back in ----------
 function Get-DeviceNodesFor([string]$VidPid, [bool]$AnyPid, [bool]$PresentOnly) {
@@ -8574,7 +8674,8 @@ function Initialize-ManagerWindow {
     # ================= Joystick IDs tab =================
     $ih = New-UiLabel "Windows gives every game controller an ID (1-16). Games and Game Controllers (joy.cpl) only see controllers whose ID works. Each ID is checked here; problems can be fixed, IDs can be moved or swapped, and the whole list can be rebuilt. Every change saves a backup first." 12 8 ($W - 24) 36 'Top,Left,Right'
     $ui.IdList = New-UiListView 12 48 ($W - 24) 300 @('ID', 44, 'Status', 300, 'Controller', 250, 'VID:PID', 90, 'Windows sees', 130, 'Used by profiles', 240) $false
-    $ui.IdProblems = New-UiLabel '' 12 ($H - 260) ($W - 24) 60 'Bottom,Left,Right'
+    $ui.IdProblems = New-UiLabel '' 12 ($H - 260) ($W - 200) 60 'Bottom,Left,Right'
+    $ui.BtnIdRepair = New-UiButton 'Repair && reboot...' ($W - 176) ($H - 258) 164 36 'Bottom,Right' $true
     $ui.IdShowEmpty = New-Object System.Windows.Forms.CheckBox
     $ui.IdShowEmpty.Text = 'Show empty IDs'; $ui.IdShowEmpty.Location = UiPt 12 ($H - 196); $ui.IdShowEmpty.Size = UiSz 160 24; $ui.IdShowEmpty.Anchor = 'Bottom,Left'
     $ui.IdUserNote = New-UiLabel '' 180 ($H - 194) ($W - 192) 40 'Bottom,Left,Right'
@@ -8606,7 +8707,7 @@ function Initialize-ManagerWindow {
 
     $ui.IdTips = New-UiLabel "Tips: activate the profile that uses a controller before fixing it (disabled controllers can't be tested). IDs are stored per controller model, so two identical controllers can't be told apart. Moving IDs can change which controller a game treats as joystick 1, so check your bindings afterwards." 12 ($H - 64) ($W - 24) 54 'Bottom,Left,Right'
     $ui.IdTips.ForeColor = $script:Theme.Muted
-    $cIds.Controls.AddRange(@($ih, $ui.IdList, $ui.IdProblems, $ui.IdShowEmpty, $ui.IdUserNote, $ui.BtnIdRefresh, $lmv, $ui.IdMoveTo, $ui.BtnIdMove, $ui.BtnIdClear, $ui.BtnIdReset, $ui.BtnIdDiag, $ui.BtnIdResetAll, $ui.BtnIdFix, $lr, $ui.BtnIdReconnect, $ui.BtnIdRebuild, $ui.BtnIdGhosts, $ui.BtnIdUnplug, $ui.BtnIdRestore, $ui.BtnIdBackups, $ui.BtnIdJoyCpl, $ui.IdTips))
+    $cIds.Controls.AddRange(@($ih, $ui.IdList, $ui.IdProblems, $ui.BtnIdRepair, $ui.IdShowEmpty, $ui.IdUserNote, $ui.BtnIdRefresh, $lmv, $ui.IdMoveTo, $ui.BtnIdMove, $ui.BtnIdClear, $ui.BtnIdReset, $ui.BtnIdDiag, $ui.BtnIdResetAll, $ui.BtnIdFix, $lr, $ui.BtnIdReconnect, $ui.BtnIdRebuild, $ui.BtnIdGhosts, $ui.BtnIdUnplug, $ui.BtnIdRestore, $ui.BtnIdBackups, $ui.BtnIdJoyCpl, $ui.IdTips))
     $ui.IdList.Size = UiSz ($W - 24) ($H - 260 - 48 - 8)
 
     # ================= USB Ports tab =================
@@ -8870,6 +8971,7 @@ function Register-ManagerEvents {
     })
     $ui.BtnIdFix.Add_Click({ Invoke-JoyIdAction { Invoke-JoyIdFix } })
     $ui.BtnIdResetAll.Add_Click({ Invoke-JoyIdAction { Reset-AllDirectInputData } })
+    $ui.BtnIdRepair.Add_Click({ Invoke-JoyIdAction { Invoke-FullControllerRepair } })
     $ui.BtnIdDiag.Add_Click({
         $r = Get-SelectedJoyIdRow
         if ($r -and $r.VidPid) { try { Invoke-ControllerDiagnosis $r } catch { Write-Log "Diagnose failed: $($_.Exception.Message)"; [void][System.Windows.Forms.MessageBox]::Show("Diagnose failed: $($_.Exception.Message)", $script:AppName) } }
