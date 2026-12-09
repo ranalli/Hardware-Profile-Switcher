@@ -2,7 +2,7 @@
 
 A lightweight Windows system tray utility that automatically manages custom HID game controller profiles (such as VIRPIL, Simucube, or Heusinkveld setups), companion apps (such as **JoyToKey**, **SimHub**, or **VoiceAttack**), Windows default audio devices, and microphone hotkeys based on which trigger executables are running.
 
-**Current version: 6.7.0**
+**Current version: 6.8.2**
 
 ## Features
 
@@ -173,6 +173,17 @@ Pick the inputs to control, one or more hotkeys, and a hotkey mode:
 | **Show a notification when the active profile changes** | A tray notification each time a profile turns on or off. On by default. |
 | **Logging** | **Disabled**: no log is written. **Info**: what the app does (profiles, devices, audio, mic hotkeys, updates). **Debug**: Info plus detailed diagnostics. |
 | **Open config and logs folder** | Opens `%LOCALAPPDATA%\SCMonitor` with `profiles_config.json` selected. |
+
+### Performance and the helper cache
+
+The app is built to stay light while you play:
+- **Event-driven polling:** Windows reports when any program starts or stops, and the profile check only runs then, plus a safety check every 15 seconds. You can turn that safety check off in Settings (**Extra profile check every 15 s while process events are active**). Then the app works only when a program starts or stops. If Windows' process-trace events can't be used, it falls back to WMI's own 2-second process check, and only if that also fails does it go back to checking every 3 seconds. The status bar shows which mode is active, and the log records why events weren't available. Each check takes one snapshot of the running programs.
+- **Memory trim:** closing the manager window to the tray hands unused memory back to Windows.
+- **Compiled-helper cache:** the C# helpers embedded in the script (audio, mic hotkeys, controller reading, USB tree, process events, DirectInput checks) are compiled once and reused from `%LOCALAPPDATA%\SCMonitor\cache`. Before, they were compiled on every launch, which took several seconds.
+  - Each cached DLL is named after a SHA-256 hash of its C# source, so editing or updating the script rebuilds it.
+  - The DLL's own SHA-256 is stored beside it and checked before every load. A file that doesn't match is deleted and rebuilt from the script.
+  - The C# source stays in the `.ps1`, so everything the app runs can still be inspected there.
+  - If your security software objects to DLLs in AppData, untick **Cache compiled helpers for faster startup** in Settings. The app then compiles in memory on every start, as before, and deletes the cache.
 
 ### Updates
 
