@@ -36,7 +36,7 @@
 #>
 
 # Bump this before publishing a new release: running copies compare it with the published script to detect updates.
-$script:AppVersion  = '6.4.4'
+$script:AppVersion  = '6.4.5'
 $script:AppName     = 'Controller Profile Monitor'
 # Published copy of this script, used by Check for Updates (and as the install source when run via irm | iex).
 $script:RepoScriptUrl = 'https://raw.githubusercontent.com/ranalli/Hardware-Profile-Switcher/refs/heads/main/ControllerProfileMonitor.ps1'
@@ -4373,6 +4373,56 @@ function Set-DeviceJoyId([string]$InstanceId, $Id) {
     if (-not $done) { Write-Log "Joystick IDs: no saved ID entry exists yet for $InstanceId." 'Debug' }
 }
 
+# ---------- ID table vs saved IDs: Windows' 16-slot table and DirectInput's saved IDs must agree ----------
+# Each enabled controller: saved ID (DirectInput), which model the table holds at that ID, and whether games see it
+function Get-JoyTableAlignment($DiSees) {
+    $table = Read-JoyTable (@(Get-JoyTableRoots)[0])
+    $out = @()
+    $enabled = @($script:DeviceCache | Where-Object { $_ -and $_.IsGameController -and $_.Status -eq 'Enabled' })
+    foreach ($d in $enabled) {
+        $vp = ([string]$d.VidPid).ToUpperInvariant()
+        if (-not $vp) { continue }
+        $saved = Get-DeviceJoyId ([string]$d.InstanceId)
+        $slot = if ($null -ne $saved) { [int]$saved + 1 } else { 0 }
+        $owner = if ($slot -ge 1 -and $slot -le 16 -and $table[$slot]) { [string]$table[$slot].OEMName } else { '' }
+        $home = @($table.Keys | Where-Object { $table[$_].OEMName -eq $vp } | Sort-Object)
+        $visible = ($null -ne $DiSees -and @($DiSees | Where-Object { $_ -eq $vp }).Count -gt 0)
+        $out += [pscustomobject]@{ Device = $d; VidPid = $vp; Saved = $saved; Slot = $slot; SlotOwner = $owner; HomeSlots = $home; Visible = $visible; Aligned = ($owner -eq $vp) }
+    }
+    return $out
+}
+
+# Rewrites the table so every enabled controller sits at the slot of its saved ID (other entries are kept where free)
+function Sync-JoyTableToSavedIds([object[]]$Alignment) {
+    foreach ($root in @(Get-JoyTableRoots)) {
+        $t = Read-JoyTable $root
+        $template = $null
+        foreach ($k in @($t.Keys | Sort-Object)) { if ($t[$k].Values.ContainsKey('Configuration')) { $template = $t[$k]; break } }
+        $new = @{}
+        foreach ($a in @($Alignment | Where-Object { $_.Slot -ge 1 -and $_.Slot -le 16 })) {
+            $src = $null
+            foreach ($h in @($a.HomeSlots)) { if ($t[$h]) { $src = $t[$h]; break } }
+            if (-not $src -and $template) {
+                $vals = @{}
+                foreach ($sfx in $template.Values.Keys) { $vals[$sfx] = @{ Kind = $template.Values[$sfx].Kind; Data = $template.Values[$sfx].Data } }
+                $vals['OEMName'] = @{ Kind = [Microsoft.Win32.RegistryValueKind]::String; Data = $a.VidPid }
+                $src = @{ OEMName = $a.VidPid; Values = $vals }
+                Write-Log "Joystick IDs: created a table entry for $($a.VidPid) from a template." 'Debug'
+            }
+            if ($src -and -not $new.ContainsKey($a.Slot)) { $new[$a.Slot] = $src }
+        }
+        $placed = @($new.Values | ForEach-Object { $_.OEMName })
+        foreach ($k in @($t.Keys | Sort-Object)) {
+            if ($new.ContainsKey($k)) { continue }
+            if ($placed -contains $t[$k].OEMName) { continue }
+            $new[$k] = $t[$k]
+        }
+        for ($s = 1; $s -le 16; $s++) { Clear-JoySlot $root $s }
+        foreach ($k in $new.Keys) { Write-JoySlot $root $k $new[$k] }
+    }
+    Write-Log "Joystick IDs: lined up the ID table with the saved IDs ($(@($Alignment | ForEach-Object { "$($_.VidPid)=ID $($_.Slot)" }) -join ', '))."
+}
+
 # Removes saved IDs that only reserve numbers: models that aren't connected, and extra entries of connected models
 function Clear-StaleSavedJoyIds {
     $present = @{}
@@ -4764,8 +4814,10 @@ function Invoke-JoyIdFix {
         foreach ($rc in @($g.Records | Where-Object { $missingVps -contains $_.VidPid })) { $guidFixes += [pscustomobject]@{ VidPid = $rc.VidPid; Guid = $g.Guid } }
     }
     $guidFixes = @($guidFixes | Sort-Object VidPid, Guid -Unique)
+    $alignment = @(Get-JoyTableAlignment (Get-DirectInputVidPids))
+    $needSync = (@($alignment | Where-Object { -not $_.Aligned -and $_.Slot -ge 1 }).Count -gt 0)
     $apps = @(Get-ControllerGrabberProcesses)
-    if ($clear.Count -eq 0 -and $missing.Count -eq 0 -and $clashes.Count -eq 0) {
+    if ($clear.Count -eq 0 -and $missing.Count -eq 0 -and $clashes.Count -eq 0 -and -not $needSync) {
         $msg = 'No problems found.'
         if (@($rows | Where-Object { $_.Kind -eq 'Reserved' }).Count -gt 0) {
             $msg += "`n`nSome IDs belong to controllers that a profile has disabled, so they can't be checked right now. Activate the profile that uses them, then check again."
@@ -4776,6 +4828,9 @@ function Invoke-JoyIdFix {
     $plan = @()
     foreach ($a in $apps) { $plan += "Close $($a.Title)$(if ($a.ProfileApp) { ' (reopened afterwards)' })" }
     foreach ($r in $clear) { $plan += "Clear ID $($r.Slot): $($r.Name) - $($r.Kind.ToLower())" }
+    if ($needSync) {
+        foreach ($al in @($alignment | Where-Object { -not $_.Aligned -and $_.Slot -ge 1 })) { $plan += "Put $($al.Device.ActualProductName) in ID table slot $($al.Slot) to match its saved ID (now: $(if ($al.SlotOwner) { $al.SlotOwner } else { 'empty' }))" }
+    }
     foreach ($gf in $guidFixes) { $plan += "Remove the GUID $($gf.Guid) that $($gf.VidPid) shares with another controller (Windows creates a new one)" }
     # Free saved IDs: not used by any other connected controller (enabled or disabled) or by another model's table slot
     $newIds = @{}
@@ -4795,6 +4850,7 @@ function Invoke-JoyIdFix {
     }
     $reconnect = @()
     foreach ($r in @($clear | Where-Object { $_.Kind -eq 'Broken' }) + $missing) { $reconnect += @($r.Devices | Where-Object { $_.Status -eq 'Enabled' }) }
+    $reconnect += @($alignment | Where-Object { -not $_.Visible } | ForEach-Object { $_.Device })
     $reconnect = @($reconnect | Sort-Object InstanceId -Unique)
     foreach ($d in $reconnect) { $plan += "Reconnect $($d.ActualProductName) so Windows registers it again" }
     $plan += 'Check again whether games can see every controller'
@@ -4809,6 +4865,7 @@ function Invoke-JoyIdFix {
                 try { Close-ControllerGrabbers $apps } finally { Clear-Busy }
             }
             foreach ($root in @(Get-JoyTableRoots)) { foreach ($r in $clear) { Clear-JoySlot $root $r.Slot } }
+            if ($needSync) { try { Sync-JoyTableToSavedIds $alignment } catch { Write-Log "Joystick IDs: couldn't line up the table: $($_.Exception.Message)" } }
             foreach ($gf in $guidFixes) { try { [void](Remove-DiGuidRecords $gf.VidPid $gf.Guid) } catch { Write-Log "Joystick IDs: couldn't remove GUID records: $($_.Exception.Message)" } }
             foreach ($inst in @($newIds.Keys)) {
                 try {
@@ -6751,6 +6808,23 @@ function Invoke-ControllerDiagnosis($Row) {
             $out.Add('')
         } else {
             $out.Add('No saved DirectInput IDs found at all.')
+            $out.Add('')
+        }
+
+        # 6b. Does the ID table agree with the saved IDs?
+        $align = @(Get-JoyTableAlignment $di)
+        if ($align.Count) {
+            $out.Add('Saved ID vs ID table vs games (enabled controllers):')
+            foreach ($al in @($align | Sort-Object Slot)) {
+                $ownerName = if (-not $al.SlotOwner) { 'empty' } elseif ($al.Aligned) { 'this controller' } else { "$($al.SlotOwner) $(Get-OemDisplayName $al.SlotOwner)" }
+                $out.Add(("  ID {0,-3} {1,-36} table slot: {2,-40} games see it: {3}" -f $(if ($al.Slot) { $al.Slot } else { '-' }), $al.Device.ActualProductName, $ownerName, $(if ($al.Visible) { 'yes' } else { 'NO' })))
+            }
+            $hidden = @($align | Where-Object { -not $_.Visible })
+            $visibleOk = @($align | Where-Object { $_.Visible })
+            if ($hidden.Count -and @($hidden | Where-Object { $_.Aligned }).Count -eq 0) {
+                $out.Add('[PROBLEM] Every controller games can''t see has an ID-table slot that is empty or holds a different controller.')
+                $causes.Insert(0, "The ID table is out of step with the saved IDs: the slot for this controller's saved ID is empty or holds another controller. Click Fix problems to line the table up with the saved IDs.")
+            }
             $out.Add('')
         }
 
