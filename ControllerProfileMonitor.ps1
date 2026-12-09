@@ -33,7 +33,7 @@
 #>
 
 # Bump this before publishing a new release: running copies compare it with the published script to detect updates.
-$script:AppVersion  = '6.1.2'
+$script:AppVersion  = '6.1.3'
 $script:AppName     = 'Controller Profile Monitor'
 # Published copy of this script, used by Check for Updates (and as the install source when run via irm | iex).
 $script:RepoScriptUrl = 'https://raw.githubusercontent.com/ranalli/Hardware-Profile-Switcher/refs/heads/main/ControllerProfileMonitor.ps1'
@@ -3673,6 +3673,19 @@ $script:Theme = @{
 function UiPt([int]$X, [int]$Y) { return New-Object System.Drawing.Point($X, $Y) }
 function UiSz([int]$W, [int]$H) { return New-Object System.Drawing.Size($W, $H) }
 
+function New-UiCanvas([int]$W, [int]$H) {
+    $p = New-Object System.Windows.Forms.Panel
+    $p.Size = UiSz $W $H
+    $p.Location = UiPt 0 0
+    return $p
+}
+
+function Attach-UiCanvas($Page, $Canvas) {
+    $Canvas.Dock = 'Fill'
+    $Page.Controls.Add($Canvas)
+    $Canvas.BringToFront()
+}
+
 function New-UiLabel([string]$Text, [int]$X, [int]$Y, [int]$W, [int]$H = 20, [string]$Anchor = 'Top,Left') {
     $l = New-Object System.Windows.Forms.Label
     $l.Text = $Text; $l.Location = UiPt $X $Y; $l.Size = UiSz $W $H; $l.Anchor = $Anchor; $l.AutoSize = $false
@@ -4367,7 +4380,7 @@ function Initialize-ManagerWindow {
     $ui.Form = $f
     $f.Text = "$($script:AppName) v$($script:AppVersion)"
     $f.ClientSize = UiSz 1120 740
-    $f.MinimumSize = UiSz 1000 680
+    $f.MinimumSize = $f.Size   # never smaller than the size the pages are laid out for
     $f.StartPosition = 'CenterScreen'
     $f.Font = $ui.Font
     $f.ShowInTaskbar = $true
@@ -4375,7 +4388,7 @@ function Initialize-ManagerWindow {
 
     # ----- Header -----
     $hdr = New-Object System.Windows.Forms.Panel
-    $hdr.Dock = 'Top'; $hdr.Height = 68; $hdr.BackColor = $script:Theme.Header
+    $hdr.Size = UiSz 1120 68; $hdr.BackColor = $script:Theme.Header
     $title = New-UiLabel $script:AppName 18 9 480 32
     $title.Font = $ui.FontTitle; $title.ForeColor = [System.Drawing.Color]::White
     $sub = New-UiLabel "v$($script:AppVersion)  |  controllers, companion apps, audio, mic hotkeys and performance per game" 20 42 520 18
@@ -4393,6 +4406,7 @@ function Initialize-ManagerWindow {
         $hb.FlatAppearance.BorderColor = [System.Drawing.Color]::FromArgb(78, 90, 112)
     }
     $hdr.Controls.AddRange(@($title, $sub, $ui.ProfilePill, $ui.MicPill, $ui.BtnPause, $ui.BtnSettings))
+    $hdr.Dock = 'Top'   # docked only after its children are placed, so their anchors measure from the real width
 
     # ----- Status bar -----
     $strip = New-Object System.Windows.Forms.StatusStrip
@@ -4420,6 +4434,12 @@ function Initialize-ManagerWindow {
     $f.Controls.Add($tabs); $f.Controls.Add($strip); $f.Controls.Add($hdr)
     $tabs.BringToFront()
 
+    # Controls anchored Right/Bottom remember their distance to the parent's edges when they are added.
+    # Tab pages are still tiny at that moment, so everything is placed on a panel of the intended size first
+    # and the panel is docked into its page afterwards (Attach-UiCanvas at the end).
+    $cProf = New-UiCanvas $W $H; $cDev = New-UiCanvas $W $H; $cAud = New-UiCanvas $W $H
+    $cMic = New-UiCanvas $W $H;  $cTw = New-UiCanvas $W $H;  $cLog = New-UiCanvas $W $H
+
     # ================= Profiles tab =================
     $l1 = New-UiLabel 'PROFILES' 12 12 262 18
     $l1.Font = $ui.FontBold; $l1.ForeColor = $script:Theme.Muted
@@ -4439,7 +4459,7 @@ function Initialize-ManagerWindow {
     $ui.BtnImport = New-UiButton 'Import...' 100 ($y0 + 72) 84 30 'Bottom,Left'
     $ui.BtnExport = New-UiButton 'Export...' 188 ($y0 + 72) 86 30 'Bottom,Left'
     $ui.ProfileManual = New-UiButton 'Activate now (manual)' 12 ($y0 + 108) 262 30 'Bottom,Left'
-    $pgProf.Controls.AddRange(@($l1, $l2, $lb, $ui.BtnNew, $ui.BtnDup, $ui.BtnDelete, $ui.BtnUp, $ui.BtnDown, $ui.BtnRename, $ui.BtnImport, $ui.BtnExport, $ui.ProfileManual))
+    $cProf.Controls.AddRange(@($l1, $l2, $lb, $ui.BtnNew, $ui.BtnDup, $ui.BtnDelete, $ui.BtnUp, $ui.BtnDown, $ui.BtnRename, $ui.BtnImport, $ui.BtnExport, $ui.ProfileManual))
 
     $ui.ProfileTitle = New-UiLabel '' 290 8 802 30 'Top,Left,Right'
     $ui.ProfileTitle.Font = $ui.FontH2
@@ -4453,8 +4473,9 @@ function Initialize-ManagerWindow {
     $pau = New-Object System.Windows.Forms.TabPage('Audio & Mic');      $pau.Name = 'AudioMic'
     $pp  = New-Object System.Windows.Forms.TabPage('Performance');      $pp.Name = 'Perf'
     foreach ($pg in @($pc, $pa, $pau, $pp)) { $pg.UseVisualStyleBackColor = $true; [void]$pt.TabPages.Add($pg) }
-    $pgProf.Controls.AddRange(@($ui.ProfileTitle, $ui.ProfileSub, $pt))
+    $cProf.Controls.AddRange(@($ui.ProfileTitle, $ui.ProfileSub, $pt))
     $PW = 794; $PH = 516
+    $cPc = New-UiCanvas $PW $PH; $cPau = New-UiCanvas $PW $PH; $cPp = New-UiCanvas $PW $PH
 
     # ----- Controllers page -----
     $ctlHint = New-UiLabel 'Tick the controllers this profile uses. They are enabled while it is active; controllers that only other profiles use are disabled. The order of the ticked rows is the order used below.' 10 6 ($PW - 20) 36 'Top,Left,Right'
@@ -4465,8 +4486,8 @@ function Initialize-ManagerWindow {
     $ui.BtnCtlRefresh = New-UiButton 'Rescan' ($PW - 120) 128 110 30 'Top,Right'
     $ui.CtlAllHid = New-Object System.Windows.Forms.CheckBox
     $ui.CtlAllHid.Text = 'Show all USB HID devices'; $ui.CtlAllHid.Location = UiPt ($PW - 120) 166; $ui.CtlAllHid.Size = UiSz 112 40; $ui.CtlAllHid.Anchor = 'Top,Right'
-    $pc.Controls.AddRange(@($ctlHint, $ui.CtlList, $ui.BtnCtlUp, $ui.BtnCtlDown, $ui.BtnCtlRefresh, $ui.CtlAllHid))
-    $ui.CtlScan = New-UiScanIndicator $pc 10 392
+    $cPc.Controls.AddRange(@($ctlHint, $ui.CtlList, $ui.BtnCtlUp, $ui.BtnCtlDown, $ui.BtnCtlRefresh, $ui.CtlAllHid))
+    $ui.CtlScan = New-UiScanIndicator $cPc 10 392
     $ui.CtlEnforce = New-Object System.Windows.Forms.CheckBox
     $ui.CtlEnforce.Text = 'Re-enable the ticked controllers one by one, in this order, whenever the profile activates (fixes the order games and joy.cpl see)'
     $ui.CtlEnforce.Location = UiPt 10 418; $ui.CtlEnforce.Size = UiSz ($PW - 20) 22; $ui.CtlEnforce.Anchor = 'Bottom,Left,Right'
@@ -4477,7 +4498,7 @@ function Initialize-ManagerWindow {
     $ui.BtnOrderNow = New-UiButton 'Apply order now' 312 444 140 30 'Bottom,Left'
     $ui.BtnJoy = New-UiButton 'Game Controllers...' 460 444 150 30 'Bottom,Left'
     $ui.BtnCtlSave = New-UiButton 'Save controllers' ($PW - 150) 478 140 30 'Bottom,Right' $true
-    $pc.Controls.AddRange(@($ui.CtlEnforce, $ld, $ui.CtlDelay, $ui.BtnOrderNow, $ui.BtnJoy, $ui.BtnCtlSave))
+    $cPc.Controls.AddRange(@($ui.CtlEnforce, $ld, $ui.CtlDelay, $ui.BtnOrderNow, $ui.BtnJoy, $ui.BtnCtlSave))
 
     # ----- Triggers & Apps page -----
     $tbl = New-Object System.Windows.Forms.TableLayoutPanel
@@ -4513,7 +4534,7 @@ function Initialize-ManagerWindow {
     $ui.MicSummary = New-UiLabel '' 16 28 ($PW - 60) 20
     $ui.BtnMicEdit = New-UiButton 'Edit mic hotkeys...' 16 58 170 30 'Top,Left' $true
     $gbM.Controls.AddRange(@($ui.MicSummary, $ui.BtnMicEdit))
-    $pau.Controls.AddRange(@($gbA, $gbM))
+    $cPau.Controls.AddRange(@($gbA, $gbM))
 
     # ----- Performance page -----
     $lp0 = New-UiLabel 'While this profile is active:' 10 10 400 20
@@ -4536,7 +4557,7 @@ function Initialize-ManagerWindow {
     $lp4 = New-UiLabel "Everything on this page is put back when the profile ends, or at the next start if the app was closed unexpectedly. Apps to close are on the Triggers & Apps page. High priority can make voice chat or streaming software less responsive." 16 220 ($PW - 40) 54 'Top,Left,Right'
     $lp4.ForeColor = $script:Theme.Muted
     $ui.BtnPerfSave = New-UiButton 'Save performance' ($PW - 150) 478 140 30 'Bottom,Right' $true
-    $pp.Controls.AddRange(@($lp0, $lp1, $ui.PerfPlan, $lp2, $ui.PerfUsb, $ui.PerfMouse, $ui.PerfDns, $lp3, $ui.PerfPrio, $lp4, $ui.BtnPerfSave))
+    $cPp.Controls.AddRange(@($lp0, $lp1, $ui.PerfPlan, $lp2, $ui.PerfUsb, $ui.PerfMouse, $ui.PerfDns, $lp3, $ui.PerfPrio, $lp4, $ui.BtnPerfSave))
 
     # ================= Devices tab =================
     $ui.BtnDevRefresh = New-UiButton 'Rescan' 12 12 100 30 'Top,Left' $true
@@ -4551,8 +4572,8 @@ function Initialize-ManagerWindow {
     $ui.DevCount.TextAlign = 'MiddleRight'; $ui.DevCount.ForeColor = $script:Theme.Muted
     $ui.DevList = New-UiListView 12 50 ($W - 24) ($H - 86) @('Device', 260, 'Status', 90, 'VID / PID', 110, 'Type', 120, 'Used by profiles', 180, 'Instance ID', 340)
     $ui.DevList.MultiSelect = $true
-    $pgDev.Controls.AddRange(@($ui.BtnDevRefresh, $ui.DevAllHid, $ui.BtnDevEnable, $ui.BtnDevDisable, $ui.BtnDevCopy, $ui.BtnDevJoy, $ui.BtnDevMgr, $ui.DevCount, $ui.DevList))
-    $ui.DevScan = New-UiScanIndicator $pgDev 12 ($H - 28)
+    $cDev.Controls.AddRange(@($ui.BtnDevRefresh, $ui.DevAllHid, $ui.BtnDevEnable, $ui.BtnDevDisable, $ui.BtnDevCopy, $ui.BtnDevJoy, $ui.BtnDevMgr, $ui.DevCount, $ui.DevList))
+    $ui.DevScan = New-UiScanIndicator $cDev 12 ($H - 28)
 
     # ================= Audio tab =================
     $gbMain = New-Object System.Windows.Forms.GroupBox
@@ -4569,7 +4590,7 @@ function Initialize-ManagerWindow {
     $lm3 = New-UiLabel 'Connected audio devices and where they are used' 12 164 600 20
     $lm3.Font = $ui.FontBold
     $ui.AudList = New-UiListView 12 188 ($W - 24) ($H - 200) @('Type', 80, 'Device', 380, 'Used by', 300, 'Mic hotkeys', 180)
-    $pgAud.Controls.AddRange(@($gbMain, $lm3, $ui.AudList))
+    $cAud.Controls.AddRange(@($gbMain, $lm3, $ui.AudList))
 
     # ================= Mic Hotkeys tab =================
     $ui.MicBig = New-UiLabel 'OFF' 12 10 300 64
@@ -4584,7 +4605,7 @@ function Initialize-ManagerWindow {
     $ui.MicList = New-UiListView 12 200 ($W - 24) ($H - 250) @('Profile', 280, 'Mic hotkeys', 500)
     $ui.MicList.MultiSelect = $false
     $ui.BtnMicProfile = New-UiButton "Edit selected profile's mic hotkeys..." 12 ($H - 40) 260 30 'Bottom,Left'
-    $pgMic.Controls.AddRange(@($ui.MicBig, $ui.MicStatus, $ui.BtnMicGlobal, $ui.MicSuspend, $lmc, $ui.MicList, $ui.BtnMicProfile))
+    $cMic.Controls.AddRange(@($ui.MicBig, $ui.MicStatus, $ui.BtnMicGlobal, $ui.MicSuspend, $lmc, $ui.MicList, $ui.BtnMicProfile))
 
     # ================= Tweaks tab =================
     $lt = New-UiLabel 'Tick a tweak to turn it on, untick it to turn it off. The change happens straight away and is logged. Original values are backed up the first time, so unticking puts them back. Tweaks stay in effect when this app is closed.' 12 8 ($W - 24) 40 'Top,Left,Right'
@@ -4598,7 +4619,7 @@ function Initialize-ManagerWindow {
     $ui.BtnRestorePoint = New-UiButton 'Create restore point' 348 ($H - 40) 170 30 'Bottom,Left'
     $ui.TweakUserNote = New-UiLabel '' 528 ($H - 44) ($W - 540) 40 'Bottom,Left,Right'
     $ui.TweakUserNote.ForeColor = $script:Theme.Bad
-    $pgTw.Controls.AddRange(@($lt, $ui.TweakList, $ui.TweakDesc, $ui.BtnTweakRefresh, $ui.BtnTweakRevert, $ui.BtnRestorePoint, $ui.TweakUserNote))
+    $cTw.Controls.AddRange(@($lt, $ui.TweakList, $ui.TweakDesc, $ui.BtnTweakRefresh, $ui.BtnTweakRevert, $ui.BtnRestorePoint, $ui.TweakUserNote))
 
     # ================= Log tab =================
     $ui.BtnLogRefresh = New-UiButton 'Refresh' 12 10 90 30
@@ -4615,9 +4636,14 @@ function Initialize-ManagerWindow {
     $ui.LogBox.Multiline = $true; $ui.LogBox.ReadOnly = $true; $ui.LogBox.ScrollBars = 'Both'; $ui.LogBox.WordWrap = $false
     $ui.LogBox.Font = New-Object System.Drawing.Font('Consolas', 9); $ui.LogBox.BackColor = [System.Drawing.Color]::FromArgb(250, 250, 251)
     $ui.LogBox.Location = UiPt 12 48; $ui.LogBox.Size = UiSz ($W - 24) ($H - 60); $ui.LogBox.Anchor = 'Top,Bottom,Left,Right'
-    $pgLog.Controls.AddRange(@($ui.BtnLogRefresh, $ui.BtnLogFolder, $ui.BtnLogClear, $ll, $ui.LogLevel, $ui.LogAuto, $ui.LogBox))
+    $cLog.Controls.AddRange(@($ui.BtnLogRefresh, $ui.BtnLogFolder, $ui.BtnLogClear, $ll, $ui.LogLevel, $ui.LogAuto, $ui.LogBox))
     $ui.LogTimer = New-Object System.Windows.Forms.Timer
     $ui.LogTimer.Interval = 2000
+
+    # Dock every canvas into its page now that all controls are placed
+    foreach ($pair in @(@($pgProf, $cProf), @($pgDev, $cDev), @($pgAud, $cAud), @($pgMic, $cMic), @($pgTw, $cTw), @($pgLog, $cLog), @($pc, $cPc), @($pau, $cPau), @($pp, $cPp))) {
+        Attach-UiCanvas $pair[0] $pair[1]
+    }
 
     Register-ManagerEvents
     $ui.Ready = $true
