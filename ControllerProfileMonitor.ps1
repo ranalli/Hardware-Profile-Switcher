@@ -36,7 +36,7 @@
 #>
 
 # Bump this before publishing a new release: running copies compare it with the published script to detect updates.
-$script:AppVersion  = '6.1.5'
+$script:AppVersion  = '6.1.6'
 $script:AppName     = 'Controller Profile Monitor'
 # Published copy of this script, used by Check for Updates (and as the install source when run via irm | iex).
 $script:RepoScriptUrl = 'https://raw.githubusercontent.com/ranalli/Hardware-Profile-Switcher/refs/heads/main/ControllerProfileMonitor.ps1'
@@ -969,6 +969,7 @@ public class JoyDevice
     internal long RateStart;
     internal long RateCount;
     internal uint XPacket;
+    internal HashSet<int> Baselined = new HashSet<int>();   // report IDs whose first state was taken silently
 }
 
 public class JoyMonitor : NativeWindow
@@ -1011,6 +1012,7 @@ public class JoyMonitor : NativeWindow
     static readonly List<System.Threading.Timer> rumbleTimers = new List<System.Threading.Timer>();
     static readonly Stopwatch clock = Stopwatch.StartNew();
     static bool xinputOk = true;
+    static bool xFirstPoll = true;
     public static int Version;
     public static string LastError = "";
     public static bool Running { get { return instance != null; } }
@@ -1031,6 +1033,7 @@ public class JoyMonitor : NativeWindow
             if (!RegisterRawInputDevices(reg, (uint)reg.Length, (uint)Marshal.SizeOf(typeof(RawInputDevice))))
                 LastError = "RegisterRawInputDevices failed (error " + Marshal.GetLastWin32Error() + ")";
             EnumerateExisting();
+            xFirstPoll = true;
             Version++;
             return true;
         }
@@ -1063,7 +1066,7 @@ public class JoyMonitor : NativeWindow
         if (count == 0) return;
         RawInputDeviceList[] list = new RawInputDeviceList[count];
         if (GetRawInputDeviceList(list, ref count, size) == unchecked((uint)-1)) return;
-        for (int i = 0; i < count; i++) { if (list[i].Type == 2) { try { AddDevice(list[i].Device); } catch { } } }
+        for (int i = 0; i < count; i++) { if (list[i].Type == 2) { try { AddDevice(list[i].Device, false); } catch { } } }
     }
 
     static string AxisName(ushort page, ushort usage)
@@ -1099,7 +1102,7 @@ public class JoyMonitor : NativeWindow
         return "0x" + page.ToString("X2") + ":0x" + usage.ToString("X2");
     }
 
-    static void AddDevice(IntPtr h)
+    static void AddDevice(IntPtr h, bool announce)
     {
         if (devices.ContainsKey(h)) return;
         int vid = 0, pid = 0; ushort page = 0, usage = 0;
@@ -1243,7 +1246,7 @@ public class JoyMonitor : NativeWindow
         d.RateStart = clock.ElapsedMilliseconds;
         devices[h] = d;
         Version++;
-        AddEvent(d, "connected (" + d.Axes.Count + " axes, " + d.Buttons.Length + " buttons, " + d.Hats.Count + " hats)");
+        if (announce) AddEvent(d, "connected (" + d.Axes.Count + " axes, " + d.Buttons.Length + " buttons, " + d.Hats.Count + " hats)");
     }
 
     static void RemoveDevice(IntPtr h)
@@ -1265,7 +1268,7 @@ public class JoyMonitor : NativeWindow
             try
             {
                 int what = m.WParam.ToInt32();
-                if (what == 1) AddDevice(m.LParam); else if (what == 2) RemoveDevice(m.LParam);
+                if (what == 1) AddDevice(m.LParam, true); else if (what == 2) RemoveDevice(m.LParam);
             }
             catch { }
         }
@@ -1287,7 +1290,7 @@ public class JoyMonitor : NativeWindow
             JoyDevice d;
             if (!devices.TryGetValue(hdev, out d))
             {
-                AddDevice(hdev);
+                AddDevice(hdev, true);
                 if (!devices.TryGetValue(hdev, out d)) return;
             }
             int off = (int)header;
@@ -1340,21 +1343,24 @@ public class JoyMonitor : NativeWindow
         }
     }
 
-    static void SetButtons(JoyDevice d, bool[] state)
+    // silent = the first state seen for a device: record it, but it isn't new input, so no event
+    static void SetButtons(JoyDevice d, bool[] state, bool silent)
     {
         for (int b = 0; b < state.Length; b++)
         {
             if (state[b] == d.Buttons[b]) continue;
             d.Buttons[b] = state[b];
+            if (silent) continue;
             if (state[b]) d.Tested[b] = true;
             AddEvent(d, "Button " + d.ButtonNames[b] + (state[b] ? " pressed" : " released"));
         }
     }
 
-    static void SetHat(JoyDevice d, int index, int angle)
+    static void SetHat(JoyDevice d, int index, int angle, bool silent)
     {
         if (d.HatAngles[index] == angle) return;
         d.HatAngles[index] = angle;
+        if (silent) return;
         AddEvent(d, "Hat " + (index + 1) + (angle < 0 ? " centered" : " " + angle + " deg"));
     }
 
@@ -1364,6 +1370,8 @@ public class JoyMonitor : NativeWindow
         CountReport(d, now);
         int rid = d.UsesReportIds ? report[0] : 0;
         uint rlen = (uint)report.Length;
+        bool silent = !d.Baselined.Contains(rid);
+        d.Baselined.Add(rid);
 
         if (d.Buttons.Length > 0 && Array.IndexOf(d.ButtonReport, rid) >= 0)
         {
@@ -1378,7 +1386,7 @@ public class JoyMonitor : NativeWindow
                     int idx;
                     if (d.UsageToIndex.TryGetValue(list[k], out idx)) state[idx] = true;
                 }
-                SetButtons(d, state);
+                SetButtons(d, state, silent);
             }
         }
         foreach (JoyAxis a in d.Axes)
@@ -1393,7 +1401,7 @@ public class JoyMonitor : NativeWindow
             if (!ReadValue(d, a, report, rid, out v)) continue;
             a.Value = v; a.HasValue = true;
             int angle = (v < a.Min || v > a.Max) ? -1 : (int)((v - a.Min) * 360L / (a.Max - a.Min + 1));
-            SetHat(d, i, angle);
+            SetHat(d, i, angle, silent);
         }
     }
 
@@ -1457,7 +1465,9 @@ public class JoyMonitor : NativeWindow
                 continue;
             }
             JoyDevice d = xdevs[i];
-            if (d == null) { d = NewXDevice(i); xdevs[i] = d; Version++; AddEvent(d, "connected"); }
+            if (d == null) { d = NewXDevice(i); xdevs[i] = d; Version++; if (!xFirstPoll) AddEvent(d, "connected"); }
+            bool silent = !d.Baselined.Contains(0);
+            d.Baselined.Add(0);
             if (s.Packet != d.XPacket) { d.XPacket = s.Packet; CountReport(d, now); }
             else if (now - d.RateStart >= 1000) { d.Hz = d.RateCount * 1000.0 / (now - d.RateStart); d.RateStart = now; d.RateCount = 0; }
             SetAxis(d.Axes[0], s.LX, now); SetAxis(d.Axes[1], s.LY, now);
@@ -1465,13 +1475,14 @@ public class JoyMonitor : NativeWindow
             SetAxis(d.Axes[4], s.LT, now); SetAxis(d.Axes[5], s.RT, now);
             bool[] state = new bool[XMasks.Length];
             for (int b = 0; b < XMasks.Length; b++) state[b] = (s.Buttons & XMasks[b]) != 0;
-            SetButtons(d, state);
+            SetButtons(d, state, silent);
             bool up = (s.Buttons & 1) != 0, down = (s.Buttons & 2) != 0, left = (s.Buttons & 4) != 0, right = (s.Buttons & 8) != 0;
             int angle = -1;
             if (up && right) angle = 45; else if (right && down) angle = 135; else if (down && left) angle = 225; else if (left && up) angle = 315;
             else if (up) angle = 0; else if (right) angle = 90; else if (down) angle = 180; else if (left) angle = 270;
-            SetHat(d, 0, angle);
+            SetHat(d, 0, angle, silent);
         }
+        xFirstPoll = false;
     }
 
     public static bool Rumble(int index, int left, int right, int milliseconds)
@@ -5441,7 +5452,20 @@ function Fill-JoyCombo {
 
 function Start-JoyTest {
     $ui = $script:UI
-    if (-not $script:JoyAvailable -or $ui.JoyRunning) { return }
+    if (-not $script:JoyAvailable) { return }
+    if ($ui.JoyRunning) {
+        # Coming back to the tab: the reader kept running, just resume the view
+        if (-not $ui.JoyViewing) {
+            $ui.JoyViewing = $true
+            [void][PushToTalk]::DrainKeyEvents()
+            [PushToTalk]::KeyEventsEnabled = $ui.JoyKeys.Checked
+            $ui.JoyView.StartView()
+            $ui.JoyTimer.Start()
+            Fill-JoyProfileCombo
+            Fill-JoyCombo
+        }
+        return
+    }
     if (-not [JoyMonitor]::Start()) {
         $ui.StatusText.Text = "Controller test couldn't start: $([JoyMonitor]::LastError)"
         Write-Log "Controller test couldn't start: $([JoyMonitor]::LastError)"
@@ -5449,6 +5473,7 @@ function Start-JoyTest {
     }
     if ([JoyMonitor]::LastError) { Write-Log "Controller test: $([JoyMonitor]::LastError)" }
     $ui.JoyRunning = $true
+    $ui.JoyViewing = $true
     [void][PushToTalk]::DrainKeyEvents()
     [PushToTalk]::KeyEventsEnabled = $ui.JoyKeys.Checked
     $ui.JoyView.StartView()
@@ -5458,10 +5483,20 @@ function Start-JoyTest {
     Write-Log 'Controller test started.' 'Debug'
 }
 
+# Leaving the tab: stop drawing and stop listing keys, but keep reading controllers (no re-detection on return)
+function Suspend-JoyTest {
+    $ui = $script:UI
+    if (-not $script:JoyAvailable -or -not $ui -or -not $ui.JoyViewing) { return }
+    $ui.JoyViewing = $false
+    try { $ui.JoyView.StopView(); $ui.JoyTimer.Stop() } catch { }
+    [PushToTalk]::KeyEventsEnabled = $false
+}
+
 function Stop-JoyTest {
     $ui = $script:UI
     if (-not $script:JoyAvailable -or -not $ui -or -not $ui.JoyRunning) { return }
     $ui.JoyRunning = $false
+    $ui.JoyViewing = $false
     try { $ui.JoyView.StopView(); $ui.JoyTimer.Stop() } catch { }
     [PushToTalk]::KeyEventsEnabled = $false
     [JoyMonitor]::Stop()
@@ -5509,7 +5544,7 @@ function Initialize-ManagerWindow {
     $ui.SuppressSelect = $false; $ui.SuppressCheck = $false; $ui.CtlDirty = $false
     $ui.ScanRunning = $false; $ui.ScanWasAll = $false; $ui.EditorProfile = $null
     $ui.PlanCache = $null; $ui.TweaksLoaded = $false
-    $ui.JoyRunning = $false; $ui.JoySuppress = $false; $ui.JoyVersion = -1; $ui.JoyWantInstance = $null
+    $ui.JoyRunning = $false; $ui.JoyViewing = $false; $ui.JoySuppress = $false; $ui.JoyVersion = -1; $ui.JoyWantInstance = $null
     $ui.JoyComboKeys = [System.Collections.ArrayList]::new()
     $ui.JoyShownKeys = @(); $ui.JoyLastActive = $null
     $ui.SuppressTweak = $false; $ui.TweakBusy = $false; $ui.TweakDblClick = $false
@@ -6037,7 +6072,7 @@ function Register-ManagerEvents {
 
     $ui.Tabs.Add_SelectedIndexChanged({
         $name = $script:UI.Tabs.SelectedTab.Name
-        if ($name -eq 'Test') { Start-JoyTest } else { Stop-JoyTest }
+        if ($name -eq 'Test') { Start-JoyTest } else { Suspend-JoyTest }
         switch ($name) {
             'Devices' { if ($null -eq $script:DeviceCache) { Request-DeviceScan $script:UI.DevAllHid.Checked } else { Fill-DeviceList } }
             'Audio'   { Fill-MainAudio }
@@ -6324,7 +6359,7 @@ function Register-ManagerEvents {
     })
     $ui.JoyKeys.Add_Click({
         [void][PushToTalk]::DrainKeyEvents()
-        [PushToTalk]::KeyEventsEnabled = ($script:UI.JoyKeys.Checked -and $script:UI.JoyRunning)
+        [PushToTalk]::KeyEventsEnabled = ($script:UI.JoyKeys.Checked -and $script:UI.JoyViewing)
     })
     $ui.BtnJoyClear.Add_Click({ $script:UI.JoyEvents.Items.Clear() })
     $ui.BtnJoyCopy.Add_Click({
