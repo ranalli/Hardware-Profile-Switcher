@@ -2,7 +2,7 @@
 
 A lightweight Windows system tray utility that automatically manages custom HID game controller profiles (such as VIRPIL, Simucube, or Heusinkveld setups), companion apps (such as **JoyToKey**, **SimHub**, or **VoiceAttack**), Windows default audio devices, and microphone hotkeys based on which trigger executables are running.
 
-**Current version: 6.1.0**
+**Current version: 6.1.7**
 
 ## Features
 
@@ -10,6 +10,7 @@ A lightweight Windows system tray utility that automatically manages custom HID 
 - **Controller order (new in 6.1):** A profile can re-enable its controllers one at a time in an order you choose when it activates. Games and `joy.cpl` generally number controllers in the order they appear, so this keeps your stick, throttle, and pedals in the same slots.
 - **Per-profile performance options (new in 6.1):** While a profile is active: switch power plan, turn off USB selective suspend, turn off mouse acceleration, flush DNS, raise the game's process priority, and close background apps (restarting them afterwards). Everything is put back when the profile ends.
 - **System-wide tweaks (new in 6.1):** Well-known gaming and network tweaks with one-click apply and revert. Original values are backed up first.
+- **Controller test (new in 6.1.4):** See every axis, button and hat switch live, check which buttons have been tested, spot jittery axes, and watch an input event log. It works while a game has focus, and Xbox-style controllers get a rumble test.
 - **Profile tools (new in 6.1):** Duplicate, rename, reorder (priority), import/export, and notifications when the active profile changes.
 
 - **Automated profile management:** Polls running processes every 3 seconds. When a profile's trigger executable (`.exe`) is running, the script enables that profile's HID game controllers, disables the other managed controllers, and launches its secondary apps. When the trigger closes, the profile is deactivated and its secondary apps are closed.
@@ -74,7 +75,8 @@ The header shows the active profile and the mic state, with **Pause poller** and
 | Tab | What it's for |
 |---|---|
 | **Profiles** | Create, duplicate, rename, delete, reorder, import and export profiles, or activate one manually. The profile nearest the top wins when several trigger programs run. Each profile has four pages, described below. |
-| **Devices** | All connected game controllers (optionally every USB HID device) with status, VID/PID, and which profiles use them. Enable or disable devices, copy instance IDs, and open Game Controllers (`joy.cpl`) or Device Manager. |
+| **Devices** | All connected game controllers (optionally every USB HID device) with status, VID/PID, and which profiles use them. Enable or disable devices, copy instance IDs, open Game Controllers (`joy.cpl`) or Device Manager, or click **Test input** to open the selected device in the Controller Test tab. |
+| **Controller Test** | Live diagnostics for one controller at a time. See [Controller test](#controller-test). |
 | **Audio** | The main default output and input, plus every connected audio device and where it is used. |
 | **Mic Hotkeys** | A large LIVE / MUTED / OFF indicator, the global mic hotkey settings, a suspend switch, and each profile's mic hotkey mode. |
 | **Tweaks** | System-wide gaming and network tweaks. See [Tweaks](#tweaks). |
@@ -157,6 +159,27 @@ Pick the inputs to control, one or more hotkeys, and a hotkey mode:
 - The startup check only shows a message if an update is available. Errors are written to the log.
 - With **Install updates automatically** on, the startup check installs without asking and restarts. If a profile is active at that moment, the update is postponed to the next start so your session isn't interrupted. A manual **Check for Updates...** always asks first.
 
+### Controller test
+
+Pick a controller from the list on the **Controller Test** tab (or select one on the **Devices** tab and click **Test input**). The view shows:
+
+| Area | What it shows |
+|---|---|
+| **Header** | Name, VID/PID (or XInput slot), how many reports per second the device sends, and how many axes, buttons and hats it has. |
+| **Stick plots** | X/Y, plus Rx/Ry (or Z/Rz) as a moving dot with a short trail, to check centring and circularity. |
+| **Axis bars** | Every axis, including sliders, dials, throttle, rudder, brake and clutch. Each shows the raw value and percent, the range reached so far (light blue), and **jitter**: how much it moved in the last 0.6 s. Leave the control untouched; jitter should be at or near 0. A larger number points to a worn or noisy pot or sensor. |
+| **Hats** | Each hat switch as a compass, with its angle. |
+| **Button grid** | Every button the device reports, with no 32-button limit. Blue means held now, green means pressed at least once, and a counter shows how many you've tested. |
+| **Input events** | A timestamped list of button presses, releases, hat moves and connects/disconnects. Optionally it also lists keyboard and mouse keys, which helps when testing macro or JoyToKey mappings. **Copy events** puts the list on the clipboard. |
+
+- **Display all joystick axes enabled for this profile** shows every controller the chosen profile uses in one scrolling view, in the profile's controller order. Each controller gets compact axis bars (two columns on wide windows), its hats and its button grid. The event list then shows only input from those controllers. Pick **(Active profile)** to follow whichever profile is active, or pick a specific profile. Controllers that aren't sending input (unplugged or disabled) are listed at the top.
+- **Reset min/max** clears the range reached, the jitter readings and the tested buttons (for every shown controller in the all-controllers view).
+- **Rumble test** runs both motors for 0.8 s on Xbox-style (XInput) controllers.
+- The test reads input directly from Windows, so it keeps working while a game has focus.
+- The reader starts automatically the first time you open the tab and keeps running while you switch tabs (so controllers aren't detected again each time). **Stop reader** turns it off and it stays off, even when you come back to the tab, until you click **Start reader**. It also stops when you close the manager window.
+- Controllers that the active profile has disabled won't appear. Activate a profile that uses them, or enable them on the Devices tab.
+- Keyboard and mouse keys are only collected while that option is ticked and the tab is open, and they're never saved.
+
 ### Controller order
 
 Windows can't renumber a device directly. Instead, the app disables the profile's ticked controllers, then enables them one at a time, top to bottom, waiting the set delay between each (750 ms by default). Most games, and the Game Controllers control panel, number controllers in the order they appear, so this sets that order.
@@ -183,7 +206,12 @@ If the app is closed unexpectedly while a profile is active, these are put back 
 
 ### Tweaks
 
-System-wide settings that stay in effect even when the app isn't running. Tick the ones you want and click **Apply ticked** or **Revert ticked**. The app saves the original values the first time you apply a tweak, and **Revert** restores them (or Windows' defaults if the tweak was applied some other way). **Create restore point** makes a Windows restore point first, if System Protection is on.
+System-wide settings that stay in effect even when the app isn't running. Each checkbox shows whether a tweak is currently on: **tick it to turn it on, untick it to turn it off**. The change happens straight away, the status column updates, and the change is written to the log (with every registry value at the **Debug** log level).
+
+- The app saves the original values the first time you turn a tweak on, and unticking restores them (or Windows' defaults if the tweak was turned on some other way).
+- **Undo all tweaks made here** restores everything the app has a backup for.
+- **Create restore point** makes a Windows restore point, if System Protection is on.
+- If the app is elevated with a different administrator account than the one you're signed in with, the tab warns you: per-user tweaks (Game Mode, Game Bar recording, mouse acceleration) would change that other account.
 
 | Tweak | What it changes | Takes effect |
 |---|---|---|
