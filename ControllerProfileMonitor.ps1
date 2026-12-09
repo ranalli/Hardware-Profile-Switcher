@@ -36,7 +36,7 @@
 #>
 
 # Bump this before publishing a new release: running copies compare it with the published script to detect updates.
-$script:AppVersion  = '6.8.1'
+$script:AppVersion  = '6.8.2'
 $script:AppName     = 'Controller Profile Monitor'
 # Published copy of this script, used by Check for Updates (and as the install source when run via irm | iex).
 $script:RepoScriptUrl = 'https://raw.githubusercontent.com/ranalli/Hardware-Profile-Switcher/refs/heads/main/ControllerProfileMonitor.ps1'
@@ -2805,6 +2805,7 @@ $script:AppSettings = [pscustomobject]@{
     ShowNotifications = $true
     AutoFixInterfaces = $true
     CacheCompiledHelpers = $true
+    SafetyCheck15s    = $true
 }
 
 # ---------- Profile model ----------
@@ -2983,6 +2984,7 @@ function Load-Config {
                 if ($null -ne $raw.Settings.ShowNotifications) { $script:AppSettings.ShowNotifications = [bool]$raw.Settings.ShowNotifications }
                 if ($null -ne $raw.Settings.AutoFixInterfaces) { $script:AppSettings.AutoFixInterfaces = [bool]$raw.Settings.AutoFixInterfaces }
                 if ($null -ne $raw.Settings.CacheCompiledHelpers) { $script:AppSettings.CacheCompiledHelpers = [bool]$raw.Settings.CacheCompiledHelpers }
+                if ($null -ne $raw.Settings.SafetyCheck15s) { $script:AppSettings.SafetyCheck15s = [bool]$raw.Settings.SafetyCheck15s }
                 if ($raw.Settings.LogLevel) {
                     $lv = $script:LogLevels | Where-Object { $_ -ieq [string]$raw.Settings.LogLevel } | Select-Object -First 1
                     if ($lv) { $script:AppSettings.LogLevel = [string]$lv }
@@ -6019,7 +6021,7 @@ function Show-SettingsDialog {
     $dlg.StartPosition = 'CenterScreen'
     $dlg.TopMost = $true
     try { $dlg.Icon = $script:Tray.Icon } catch { }
-    $dlg.ClientSize = New-Object System.Drawing.Size(390, 402)
+    $dlg.ClientSize = New-Object System.Drawing.Size(390, 428)
 
     $chkStartup = New-Object System.Windows.Forms.CheckBox
     $chkStartup.Text = 'Launch at Startup'
@@ -6071,18 +6073,24 @@ function Show-SettingsDialog {
     $chkCache.Location = New-Object System.Drawing.Point(16, 196)
     $chkCache.Checked = [bool]$script:AppSettings.CacheCompiledHelpers
 
+    $chkSafety = New-Object System.Windows.Forms.CheckBox
+    $chkSafety.Text = 'Extra profile check every 15 s while process events are active'
+    $chkSafety.AutoSize = $true
+    $chkSafety.Location = New-Object System.Drawing.Point(16, 222)
+    $chkSafety.Checked = [bool]$script:AppSettings.SafetyCheck15s
+
     $lblLog = New-Object System.Windows.Forms.Label
     $lblLog.Text = 'Logging:'
     $lblLog.AutoSize = $false
     $lblLog.TextAlign = 'MiddleLeft'
     $lblLog.Size = New-Object System.Drawing.Size(60, 24)
-    $lblLog.Location = New-Object System.Drawing.Point(16, 234)
+    $lblLog.Location = New-Object System.Drawing.Point(16, 260)
 
     $cmbLog = New-Object System.Windows.Forms.ComboBox
     $cmbLog.DropDownStyle = 'DropDownList'
     [void]$cmbLog.Items.AddRange(@('Disabled', 'Info', 'Debug'))
     $cmbLog.Size = New-Object System.Drawing.Size(120, 24)
-    $cmbLog.Location = New-Object System.Drawing.Point(80, 234)
+    $cmbLog.Location = New-Object System.Drawing.Point(80, 260)
     $idx = $cmbLog.Items.IndexOf([string]$script:AppSettings.LogLevel)
     $cmbLog.SelectedIndex = $(if ($idx -ge 0) { $idx } else { 1 })
 
@@ -6091,21 +6099,21 @@ function Show-SettingsDialog {
     $lblLogHelp.ForeColor = [System.Drawing.SystemColors]::GrayText
     $lblLogHelp.AutoSize = $false
     $lblLogHelp.Size = New-Object System.Drawing.Size(358, 76)
-    $lblLogHelp.Location = New-Object System.Drawing.Point(16, 266)
+    $lblLogHelp.Location = New-Object System.Drawing.Point(16, 292)
 
     $btnFolder = New-Object System.Windows.Forms.Button
     $btnFolder.Text = 'Open config and logs folder'
     $btnFolder.Size = New-Object System.Drawing.Size(200, 28)
-    $btnFolder.Location = New-Object System.Drawing.Point(16, 358)
+    $btnFolder.Location = New-Object System.Drawing.Point(16, 384)
 
     $btnClose = New-Object System.Windows.Forms.Button
     $btnClose.Text = 'Close'
     $btnClose.Size = New-Object System.Drawing.Size(90, 28)
-    $btnClose.Location = New-Object System.Drawing.Point(284, 358)
+    $btnClose.Location = New-Object System.Drawing.Point(284, 384)
     $btnClose.DialogResult = [System.Windows.Forms.DialogResult]::Cancel
     $dlg.CancelButton = $btnClose
 
-    $dlg.Controls.AddRange(@($chkStartup, $chkAuto, $chkAutoInst, $btnUpdate, $lblVer, $chkNotify, $chkIface, $chkCache, $lblLog, $cmbLog, $lblLogHelp, $btnFolder, $btnClose))
+    $dlg.Controls.AddRange(@($chkStartup, $chkAuto, $chkAutoInst, $btnUpdate, $lblVer, $chkNotify, $chkIface, $chkCache, $chkSafety, $lblLog, $cmbLog, $lblLogHelp, $btnFolder, $btnClose))
 
     $chkStartup.Add_Click({
         try { Set-Startup $chkStartup.Checked }
@@ -6127,6 +6135,12 @@ function Show-SettingsDialog {
         $script:AppSettings.AutoUpdate = $chkAutoInst.Checked
         Save-Config
         Write-Log "Setting changed: install updates automatically = $($chkAutoInst.Checked)"
+    })
+    $chkSafety.Add_Click({
+        $script:AppSettings.SafetyCheck15s = $chkSafety.Checked
+        Save-Config
+        Write-Log "Setting changed: extra 15 s profile check = $($chkSafety.Checked)"
+        if ($script:UI -and $script:UI.Ready) { Update-ManagerHeader }
     })
     $chkCache.Add_Click({
         $script:AppSettings.CacheCompiledHelpers = $chkCache.Checked
@@ -6725,7 +6739,7 @@ function Update-ManagerHeader {
         $ui.MicPill.Text = 'MIC MUTED'; $ui.MicPill.BackColor = $script:Theme.Ok
     }
     $ui.BtnPause.Text = if ($script:IsPaused) { 'Resume poller' } else { 'Pause poller' }
-    $pollText = if ($script:IsPaused) { 'Poller paused' } elseif ($script:ProcWatchOk) { "Event-driven (check every $($script:PollHeartbeatSec) s)" } else { "Polling every $([int]($script:PollMs / 1000)) s" }
+    $pollText = if ($script:IsPaused) { 'Poller paused' } elseif ($script:ProcWatchOk) { if ($script:AppSettings.SafetyCheck15s) { "Event-driven (check every $($script:PollHeartbeatSec) s)" } else { 'Event-driven only' } } else { "Polling every $([int]($script:PollMs / 1000)) s" }
     $ui.StatusRight.Text = "$pollText  |  v$($script:AppVersion)"
     $ui.ProfileList.Invalidate()
     if ($ui.ProfileManual) {
@@ -9747,7 +9761,7 @@ $script:Timer.Add_Tick({
     # Re-entrancy guard: ordered controller enabling and busy dialogs pump messages, which can fire this timer again
     if ($script:InPoll) { return }
     # With process events running, only do the full check when a program started/stopped, or every 15 s as a safety net
-    if ($script:ProcWatchOk -and -not ([ProcWatch]::TakeDirty()) -and ([DateTime]::UtcNow - $script:LastFullPoll).TotalSeconds -lt $script:PollHeartbeatSec) { return }
+    if ($script:ProcWatchOk -and -not ([ProcWatch]::TakeDirty()) -and (-not $script:AppSettings.SafetyCheck15s -or ([DateTime]::UtcNow - $script:LastFullPoll).TotalSeconds -lt $script:PollHeartbeatSec)) { return }
     $script:LastFullPoll = [DateTime]::UtcNow
     $script:InPoll = $true
     try { Check-Pollers }
