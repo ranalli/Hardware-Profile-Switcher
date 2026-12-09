@@ -33,7 +33,7 @@
 #>
 
 # Bump this before publishing a new release: running copies compare it with the published script to detect updates.
-$script:AppVersion  = '6.1.0'
+$script:AppVersion  = '6.1.1'
 $script:AppName     = 'Controller Profile Monitor'
 # Published copy of this script, used by Check for Updates (and as the install source when run via irm | iex).
 $script:RepoScriptUrl = 'https://raw.githubusercontent.com/ranalli/Hardware-Profile-Switcher/refs/heads/main/ControllerProfileMonitor.ps1'
@@ -3312,7 +3312,7 @@ function Update-Tooltip {
     }
     if ($text.Length -gt 63) { $text = $text.Substring(0, 63) }
     $script:Tray.Text = $text
-    if ($script:UI -and -not $script:UI.Form.IsDisposed -and $script:UI.Form.Visible) { Update-ManagerHeader }
+    if ($script:UI -and $script:UI.Ready -and -not $script:UI.Form.IsDisposed -and $script:UI.Form.Visible) { Update-ManagerHeader }
 }
 
 $script:Menu = New-Object System.Windows.Forms.ContextMenuStrip
@@ -3641,7 +3641,7 @@ function Rebuild-ContextMenu {
     [void]$script:Menu.Items.Add('-')
     [void]$script:Menu.Items.Add($miExit)
 
-    if ($script:UI -and -not $script:UI.Form.IsDisposed -and $script:UI.Form.Visible) { Refresh-ProfileList }
+    if ($script:UI -and $script:UI.Ready -and -not $script:UI.Form.IsDisposed -and $script:UI.Form.Visible) { Refresh-ProfileList }
 }
 
 # =====================================================================================================
@@ -3756,7 +3756,7 @@ function Request-DeviceScan([bool]$All = $false) {
 # ---------- Header ----------
 function Update-ManagerHeader {
     $ui = $script:UI
-    if (-not $ui -or $ui.Form.IsDisposed) { return }
+    if (-not $ui -or -not $ui.Ready -or $ui.Form.IsDisposed) { return }
     if ($script:IsPaused) {
         $ui.ProfilePill.Text = 'POLLER PAUSED'; $ui.ProfilePill.BackColor = $script:Theme.Warn
     } elseif ($script:ManualOverrideName) {
@@ -3786,7 +3786,7 @@ function Update-ManagerHeader {
 # ---------- Profiles list ----------
 function Refresh-ProfileList($SelectProfile = $null) {
     $ui = $script:UI
-    if (-not $ui) { return }
+    if (-not $ui -or -not $ui.Ready) { return }
     $current = if ($SelectProfile) { $SelectProfile } else { Get-SelectedProfile }
     $ui.SuppressSelect = $true
     try {
@@ -3865,7 +3865,7 @@ function Update-ControllerOrderNumbers {
 
 function Fill-ControllerList([switch]$FromProfile) {
     $ui = $script:UI
-    if (-not $ui) { return }
+    if (-not $ui -or -not $ui.Ready) { return }
     $p = $ui.EditorProfile
     $lv = $ui.CtlList
     # Keep unsaved ticks/order when the list is only being refreshed by a new scan
@@ -3958,7 +3958,7 @@ function Save-ControllerPage {
 # ---------- Devices tab ----------
 function Fill-DeviceList {
     $ui = $script:UI
-    if (-not $ui) { return }
+    if (-not $ui -or -not $ui.Ready) { return }
     $lv = $ui.DevList
     $lv.BeginUpdate()
     try {
@@ -4260,8 +4260,8 @@ function Remove-ProfilePaths([string]$Which, $ListBox) {
 function New-PathGroup([string]$Title, [string]$Hint, [string]$Which) {
     $gb = New-Object System.Windows.Forms.GroupBox
     $gb.Text = $Title; $gb.Dock = 'Fill'; $gb.Padding = New-Object System.Windows.Forms.Padding(8)
-    $hint = New-Object System.Windows.Forms.Label
-    $hint.Text = $Hint; $hint.Dock = 'Top'; $hint.Height = 36; $hint.ForeColor = $script:Theme.Muted
+    $hintLabel = New-Object System.Windows.Forms.Label
+    $hintLabel.Text = $Hint; $hintLabel.Dock = 'Top'; $hintLabel.Height = 36; $hintLabel.ForeColor = $script:Theme.Muted
     $lb = New-Object System.Windows.Forms.ListBox
     $lb.Dock = 'Fill'; $lb.SelectionMode = 'MultiExtended'; $lb.HorizontalScrollbar = $true; $lb.IntegralHeight = $false
     $flow = New-Object System.Windows.Forms.FlowLayoutPanel
@@ -4271,7 +4271,7 @@ function New-PathGroup([string]$Title, [string]$Hint, [string]$Which) {
     $bRem = New-UiButton 'Remove' 0 0 76 28
     $bFile.Tag = $Which; $bRun.Tag = $Which; $bRem.Tag = $Which
     $flow.Controls.AddRange(@($bFile, $bRun, $bRem))
-    $gb.Controls.Add($lb); $gb.Controls.Add($flow); $gb.Controls.Add($hint)
+    $gb.Controls.Add($lb); $gb.Controls.Add($flow); $gb.Controls.Add($hintLabel)
     $lb.BringToFront()
 
     $bFile.Add_Click({
@@ -4401,15 +4401,15 @@ function Initialize-ManagerWindow {
     $PW = 794; $PH = 516
 
     # ----- Controllers page -----
-    $h = New-UiLabel 'Tick the controllers this profile uses. They are enabled while it is active; controllers that only other profiles use are disabled. The order of the ticked rows is the order used below.' 10 6 ($PW - 20) 36 'Top,Left,Right'
-    $h.ForeColor = $script:Theme.Muted
+    $ctlHint = New-UiLabel 'Tick the controllers this profile uses. They are enabled while it is active; controllers that only other profiles use are disabled. The order of the ticked rows is the order used below.' 10 6 ($PW - 20) 36 'Top,Left,Right'
+    $ctlHint.ForeColor = $script:Theme.Muted
     $ui.CtlList = New-UiListView 10 44 ($PW - 140) 342 @('#', 36, 'Controller', 230, 'Status', 90, 'VID / PID', 110, 'Instance ID', 330) $true
     $ui.BtnCtlUp = New-UiButton ([string][char]0x25B2 + ' Up') ($PW - 120) 44 110 30 'Top,Right'
     $ui.BtnCtlDown = New-UiButton ([string][char]0x25BC + ' Down') ($PW - 120) 80 110 30 'Top,Right'
     $ui.BtnCtlRefresh = New-UiButton 'Rescan' ($PW - 120) 128 110 30 'Top,Right'
     $ui.CtlAllHid = New-Object System.Windows.Forms.CheckBox
     $ui.CtlAllHid.Text = 'Show all USB HID devices'; $ui.CtlAllHid.Location = UiPt ($PW - 120) 166; $ui.CtlAllHid.Size = UiSz 112 40; $ui.CtlAllHid.Anchor = 'Top,Right'
-    $pc.Controls.AddRange(@($h, $ui.CtlList, $ui.BtnCtlUp, $ui.BtnCtlDown, $ui.BtnCtlRefresh, $ui.CtlAllHid))
+    $pc.Controls.AddRange(@($ctlHint, $ui.CtlList, $ui.BtnCtlUp, $ui.BtnCtlDown, $ui.BtnCtlRefresh, $ui.CtlAllHid))
     $ui.CtlScan = New-UiScanIndicator $pc 10 392
     $ui.CtlEnforce = New-Object System.Windows.Forms.CheckBox
     $ui.CtlEnforce.Text = 'Re-enable the ticked controllers one by one, in this order, whenever the profile activates (fixes the order games and joy.cpl see)'
@@ -4563,20 +4563,34 @@ function Initialize-ManagerWindow {
     $ui.LogTimer.Interval = 2000
 
     Register-ManagerEvents
+    $ui.Ready = $true
     Write-Log 'Manager window created.' 'Debug'
 }
 
 function Show-Manager([string]$Tab = '') {
-    if (-not $script:UI -or $script:UI.Form.IsDisposed) { Initialize-ManagerWindow }
-    $f = $script:UI.Form
-    if (-not $f.Visible) { $f.Show() }
-    if ($f.WindowState -eq [System.Windows.Forms.FormWindowState]::Minimized) { $f.WindowState = 'Normal' }
-    $f.Activate()
-    if ($Tab) { $script:UI.Tabs.SelectedTab = $script:UI.Tabs.TabPages[$Tab] }
-    Refresh-ProfileList
-    Update-ManagerHeader
-    $script:UI.LogTimer.Start()
-    if ($null -eq $script:DeviceCache -and -not $script:UI.ScanRunning) { Request-DeviceScan $false }
+    try {
+        if (-not $script:UI -or -not $script:UI.Ready -or $script:UI.Form.IsDisposed) {
+            # A window left half-built by an earlier error is thrown away and built again
+            if ($script:UI -and $script:UI.Form) { try { $script:Exiting = $true; $script:UI.Form.Dispose() } catch { } finally { $script:Exiting = $false } }
+            $script:UI = $null
+            Initialize-ManagerWindow
+        }
+        $f = $script:UI.Form
+        if (-not $f.Visible) { $f.Show() }
+        if ($f.WindowState -eq [System.Windows.Forms.FormWindowState]::Minimized) { $f.WindowState = 'Normal' }
+        $f.Activate()
+        if ($Tab) { $script:UI.Tabs.SelectedTab = $script:UI.Tabs.TabPages[$Tab] }
+        Refresh-ProfileList
+        Update-ManagerHeader
+        $script:UI.LogTimer.Start()
+        if ($null -eq $script:DeviceCache -and -not $script:UI.ScanRunning) { Request-DeviceScan $false }
+    } catch {
+        $msg = $_.Exception.Message
+        $where = $_.InvocationInfo.PositionMessage
+        Write-Log "Manager window error: $msg $where"
+        [void][System.Windows.Forms.MessageBox]::Show("The manager window couldn't open:`n$msg`n`n$where`n`nDetails are in service_log.txt.", $script:AppName,
+            [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Error)
+    }
 }
 
 # ---------- Profile actions ----------
