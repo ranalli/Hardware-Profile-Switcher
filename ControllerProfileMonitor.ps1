@@ -36,7 +36,7 @@
 #>
 
 # Bump this before publishing a new release: running copies compare it with the published script to detect updates.
-$script:AppVersion  = '6.4.1'
+$script:AppVersion  = '6.4.2'
 $script:AppName     = 'Controller Profile Monitor'
 # Published copy of this script, used by Check for Updates (and as the install source when run via irm | iex).
 $script:RepoScriptUrl = 'https://raw.githubusercontent.com/ranalli/Hardware-Profile-Switcher/refs/heads/main/ControllerProfileMonitor.ps1'
@@ -4372,6 +4372,33 @@ function Set-DeviceJoyId([string]$InstanceId, $Id) {
     if (-not $done) { Write-Log "Joystick IDs: no saved ID entry exists yet for $InstanceId." 'Debug' }
 }
 
+# Removes saved IDs that only reserve numbers: models that aren't connected, and extra entries of connected models
+function Clear-StaleSavedJoyIds {
+    $present = @{}
+    foreach ($g in @($script:DeviceCache | Where-Object { $_ -and $_.IsGameController })) {
+        $vp = ([string]$g.VidPid).ToUpperInvariant()
+        if ($vp) { $present[$vp] = 1 + [int]$present[$vp] }
+    }
+    $cleared = 0
+    foreach ($grp in @(Get-DiCalibEntries | Where-Object { $null -ne $_.Id } | Group-Object Root, VidPid)) {
+        $entries = @($grp.Group)
+        $keep = if ($present.ContainsKey($entries[0].VidPid)) { $present[$entries[0].VidPid] } else { 0 }
+        for ($i = $keep; $i -lt $entries.Count; $i++) {
+            $e = $entries[$i]
+            $k = (Get-RegHive $e.Root).OpenSubKey($e.Path, $true)
+            if ($k) { try { $k.DeleteValue('Joystick Id', $false); $cleared++ } finally { $k.Close() } }
+        }
+    }
+    Write-Log "Joystick IDs: cleared $cleared saved ID(s) held by controllers that aren't connected or by duplicate entries."
+    return $cleared
+}
+
+function Backup-DirectInputKey([string]$Reason) {
+    if (-not (Test-Path -LiteralPath $script:JoyBackupDir)) { New-Item -ItemType Directory -Path $script:JoyBackupDir -Force | Out-Null }
+    $file = Join-Path $script:JoyBackupDir ("{0}_{1}_HKCU_DirectInput_all.reg" -f (Get-Date -Format 'yyyyMMdd_HHmmss'), ($Reason -replace '[^A-Za-z0-9]', ''))
+    & reg.exe export "HKCU\$($script:JoyPropsBase)\DirectInput" $file /y 2>&1 | Out-Null
+}
+
 function Backup-DeviceJoyIds([string]$Reason, [string[]]$InstanceIds) {
     $vps = @($InstanceIds | Where-Object { $_ -match 'VID_[0-9A-F]{4}&PID_[0-9A-F]{4}' } | ForEach-Object { [regex]::Match($_, 'VID_[0-9A-F]{4}&PID_[0-9A-F]{4}').Value.ToUpperInvariant() } | Select-Object -Unique)
     if ($vps.Count) { [void](Backup-JoyRegistry $Reason $vps) }
@@ -4743,9 +4770,9 @@ function Invoke-JoyIdRebuild {
     foreach ($r in @($rows | Where-Object { $_.Slot -gt 0 -and $_.VidPid } | Sort-Object Slot)) {
         foreach ($d in @($r.Devices)) { if (-not ($ordered | Where-Object { $_.InstanceId -eq $d.InstanceId })) { $ordered.Add($d) } }
     }
-    foreach ($d in @($all | Sort-Object ActualProductName)) { if (-not ($ordered | Where-Object { $_.InstanceId -eq $d.InstanceId })) { $ordered.Add($d) } }
+    foreach ($d in @($all | Sort-Object @{ Expression = { if ($_.Status -eq 'Enabled') { 0 } else { 1 } } }, ActualProductName)) { if (-not ($ordered | Where-Object { $_.InstanceId -eq $d.InstanceId })) { $ordered.Add($d) } }
     $names = @($ordered | ForEach-Object { $_.ActualProductName })
-    $text = "Rebuild all joystick IDs?`n`nThe ID table is emptied, then every game controller is switched off and brought back one at a time, which takes about 2 seconds each. They get new IDs in this order:`n`n"
+    $text = "Rebuild all joystick IDs?`n`nSaved IDs held by controllers that aren't connected (and duplicate entries) are cleared, so the numbers run 1, 2, 3... without gaps.`n`nThe ID table is emptied, then every game controller is switched off and brought back one at a time, which takes about 2 seconds each. They get new IDs in this order:`n`n"
     for ($i = 0; $i -lt $names.Count; $i++) { $text += "  ID $($i + 1): $($names[$i])`n" }
     $text += "`nControllers that a profile keeps disabled are switched on briefly so they get an ID too, then your current profile state is put back. Games that saved bindings by ID may need those bindings checked. A backup is saved first."
     if (-not (Confirm-Action 'Rebuild joystick IDs' $text)) { return }
@@ -4759,6 +4786,8 @@ function Invoke-JoyIdRebuild {
             }
             foreach ($root in @(Get-JoyTableRoots)) { for ($s = 1; $s -le 16; $s++) { Clear-JoySlot $root $s } }
             Backup-DeviceJoyIds 'rebuild' @($ordered | ForEach-Object { [string]$_.InstanceId })
+            Backup-DirectInputKey 'rebuild'
+            [void](Clear-StaleSavedJoyIds)
             $i = 0
             foreach ($d in $ordered) {
                 # Assign IDs in the new order up front, so no two controllers can end up sharing one
@@ -6615,6 +6644,11 @@ function Invoke-ControllerDiagnosis($Row) {
             }
             if ($d) {
                 $myId = Get-DeviceJoyId ([string]$d.InstanceId)
+                $enabledCount = @($saved | Where-Object { $_.Device.Status -eq 'Enabled' }).Count
+                if ($null -ne $myId -and $myId -ge $enabledCount) {
+                    $out.Add("[!] This controller has saved ID $($myId + 1) although only $enabledCount controller(s) are enabled. Lower IDs are reserved by other or unplugged devices.")
+                    $causes.Insert(0, "Its saved joystick ID ($($myId + 1)) sits behind IDs reserved by unplugged or disabled devices. Click Rebuild all IDs: it clears saved IDs of devices that aren't connected and numbers the connected ones 1, 2, 3... with enabled controllers first.")
+                }
                 $dupe = @($saved | Where-Object { $null -ne $myId -and $_.Id -eq $myId -and $_.Device.InstanceId -ne $d.InstanceId })
                 if ($dupe.Count) {
                     $out.Add("[PROBLEM] Saved ID $($myId + 1) is also used by $((@($dupe | ForEach-Object { $_.Device.ActualProductName })) -join ', '). Only one of them is shown to games.")
