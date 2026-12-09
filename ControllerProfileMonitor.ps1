@@ -36,7 +36,7 @@
 #>
 
 # Bump this before publishing a new release: running copies compare it with the published script to detect updates.
-$script:AppVersion  = '6.6.1'
+$script:AppVersion  = '6.6.3'
 $script:AppName     = 'Controller Profile Monitor'
 # Published copy of this script, used by Check for Updates (and as the install source when run via irm | iex).
 $script:RepoScriptUrl = 'https://raw.githubusercontent.com/ranalli/Hardware-Profile-Switcher/refs/heads/main/ControllerProfileMonitor.ps1'
@@ -4772,7 +4772,12 @@ function Get-JoyIdRows {
         } elseif ($r -eq 0) {
             $status = 'OK'; $kind = 'OK'
         } elseif ($enabled.Count -gt 0) {
-            $status = "BROKEN - connected, but Windows can't use this ID"; $kind = 'Broken'
+            if ($null -ne $diSees -and @($diSees | Where-Object { $_ -eq $oem }).Count -gt 0) {
+                # Games (DirectInput) see it; only the old winmm joystick API can't open this slot
+                $status = 'OK - games see it (old joystick API can''t use this ID)'; $kind = 'OK'
+            } else {
+                $status = "BROKEN - connected, but Windows can't use this ID"; $kind = 'Broken'
+            }
         } elseif ($found.Count -gt 0) {
             $status = 'Reserved - controller disabled by a profile'; $kind = 'Reserved'
         } else {
@@ -7151,7 +7156,7 @@ function Invoke-ControllerDiagnosis($Row) {
                     $out.Add("[!] This controller has saved ID $($myId + 1) although only $enabledCount controller(s) are enabled. Lower IDs are reserved by other or unplugged devices.")
                     $causes.Insert(0, "Its saved joystick ID ($($myId + 1)) sits behind IDs reserved by unplugged or disabled devices. Click Rebuild all IDs: it clears saved IDs of devices that aren't connected and numbers the connected ones 1, 2, 3... with enabled controllers first.")
                 }
-                $dupe = @($saved | Where-Object { $null -ne $myId -and $_.Id -eq $myId -and $_.Device.InstanceId -ne $d.InstanceId })
+                $dupe = @($saved | Where-Object { $null -ne $myId -and $_.Id -eq $myId -and $_.Device.InstanceId -ne $d.InstanceId -and $_.Device.Status -eq 'Enabled' })
                 if ($dupe.Count) {
                     $out.Add("[PROBLEM] Saved ID $($myId + 1) is also used by $((@($dupe | ForEach-Object { $_.Device.ActualProductName })) -join ', '). Only one of them is shown to games.")
                     $causes.Insert(0, 'Joystick ID clash: this controller has the same saved ID as another connected controller, so DirectInput shows only one of them. Click Fix problems to give it a free ID.')
@@ -7252,8 +7257,13 @@ function Invoke-ControllerDiagnosis($Row) {
         }
     } finally { Clear-Busy 'Check finished.' }
 
+    $diVisible = ($null -ne $di -and @($di | Where-Object { $_ -eq $vp }).Count -gt 0)
+    if ($diVisible -and $causes.Count) {
+        $out.Insert(0, '(The [!] / [PROBLEM] notes below are informational: games can already see this controller.)')
+        $causes.Clear()
+    }
     $summary = if ($causes.Count) { "Likely cause:`n- $($causes -join "`n- ")" }
-               elseif ($null -ne $di -and @($di | Where-Object { $_ -eq $vp }).Count -gt 0) { 'Games can see this controller through DirectInput. If joy.cpl still lacks it, open Game Controllers once so Windows assigns an ID, then click Refresh.' }
+               elseif ($diVisible) { 'No problem: games can see this controller through DirectInput, and it should be listed in Game Controllers (joy.cpl).' }
                else { "No known blocker was found. Try Reset cache for this controller, then Rebuild all IDs. If it still fails, copy this report and share it." }
     Write-Log "Diagnosis for $($Row.Name): $($summary -replace "`n", ' ')"
     $out.Insert(0, '')
@@ -9406,12 +9416,16 @@ if ($script:PerfState) {
 # ---------- Dynamic Poller Loop ----------
 function Check-Pollers {
     if ($script:IsPaused) { return }
+    # First poll after launch: enforce the state fully (devices may be left over from before a reboot or a crash)
+    $force = -not $script:StartupStateApplied
+    $script:StartupStateApplied = $true
+    if ($force) { Write-Log 'Startup: enforcing the current profile state on all managed controllers.' }
 
     # Enforce manual override if active
     if ($script:ManualOverrideName) {
         $exists = $script:Profiles | Where-Object { $_.Name -eq $script:ManualOverrideName } | Select-Object -First 1
         if ($exists) {
-            Apply-ProfileState -TargetProfileName $script:ManualOverrideName
+            Apply-ProfileState -TargetProfileName $script:ManualOverrideName -ForceReapply $force
             Update-TriggerPriority
             return
         } else {
@@ -9432,7 +9446,7 @@ function Check-Pollers {
         Write-Log "Poller: trigger match changed to '$matchedProfileName' (was '$($script:ActiveProfileName)')." 'Debug'
     }
 
-    Apply-ProfileState -TargetProfileName $matchedProfileName
+    Apply-ProfileState -TargetProfileName $matchedProfileName -ForceReapply $force
     Update-TriggerPriority
 
     # First poll only: if nothing is running at launch, put audio on the main default
