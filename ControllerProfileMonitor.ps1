@@ -36,7 +36,7 @@
 #>
 
 # Bump this before publishing a new release: running copies compare it with the published script to detect updates.
-$script:AppVersion  = '6.4.6'
+$script:AppVersion  = '6.4.7'
 $script:AppName     = 'Controller Profile Monitor'
 # Published copy of this script, used by Check for Updates (and as the install source when run via irm | iex).
 $script:RepoScriptUrl = 'https://raw.githubusercontent.com/ranalli/Hardware-Profile-Switcher/refs/heads/main/ControllerProfileMonitor.ps1'
@@ -4967,6 +4967,72 @@ function Reset-DirectInputCache([string[]]$VidPids) {
     }
 }
 
+# ---------- Reset all DirectInput data: Windows rebuilds every joystick record from the connected controllers ----------
+function Reset-AllDirectInputData {
+    $all = @(Get-PresentGameControllers)
+    $enabled = @($all | Where-Object { $_.Status -eq 'Enabled' })
+    if ($enabled.Count -eq 0) { [void][System.Windows.Forms.MessageBox]::Show('No enabled game controllers found. Click Enable all controllers (Controller Test tab) or activate a profile first.', $script:AppName); return }
+    $apps = @(Get-ControllerGrabberProcesses)
+    # Bring them back in their current working-ID order, then the rest by name
+    $order = @($enabled | Sort-Object @{ Expression = { $x = Get-DeviceJoyId ([string]$_.InstanceId); if ($null -eq $x) { 99 } else { $x } } }, ActualProductName)
+    $text = "Reset ALL of Windows' game controller data for your account?`n`nThis deletes the joystick ID table, DirectInput's saved records (IDs, GUIDs, joy.cpl calibration) and the per-model entries for every controller Windows has ever seen, then reconnects your enabled controllers one at a time so Windows rebuilds everything from scratch:`n`n"
+    for ($i = 0; $i -lt $order.Count; $i++) { $text += "  $($i + 1). $($order[$i].ActualProductName)`n" }
+    if ($apps.Count) { $text += "`nThese programs are closed first: $((@($apps | ForEach-Object { $_.Name })) -join ', ') (your profile's apps are reopened)." }
+    $text += "`n`nCalibration made in Game Controllers (joy.cpl) is lost; calibration in VPC, Heusinkveld, Simucube or other makers' software is NOT affected. Games that bind by joystick number may need bindings checked. Everything is backed up first and can be restored. Close all games first."
+    if (-not (Confirm-Action 'Reset all DirectInput data' $text)) { return }
+
+    if (-not (Test-Path -LiteralPath $script:JoyBackupDir)) { New-Item -ItemType Directory -Path $script:JoyBackupDir -Force | Out-Null }
+    $stamp = Get-Date -Format 'yyyyMMdd_HHmmss'
+    $keys = @(
+        @{ Path = "HKCU\System\CurrentControlSet\Control\MediaProperties"; Tag = 'HKCU_MediaProperties' },
+        @{ Path = "HKCU\System\CurrentControlSet\Control\MediaResources\Joystick"; Tag = 'HKCU_MediaResources_Joystick' }
+    )
+    foreach ($k in $keys) {
+        $file = Join-Path $script:JoyBackupDir ("{0}_resetall_{1}.reg" -f $stamp, $k.Tag)
+        & reg.exe export $k.Path $file /y 2>&1 | Out-Null
+    }
+    Write-Log "Reset all DirectInput data: backed up to $($script:JoyBackupDir) ($stamp)."
+
+    $state = @{ Reopened = @() }
+    Invoke-WithPollerHeld {
+        try {
+            if ($apps.Count) { Set-Busy 'Closing controller tools...'; try { Close-ControllerGrabbers $apps } finally { Clear-Busy } }
+            Set-Busy 'Resetting all game controller data...'
+            try {
+                foreach ($d in $order) { Disable-PnpDevice -InstanceId ([string]$d.InstanceId) -Confirm:$false -ErrorAction SilentlyContinue; [System.Windows.Forms.Application]::DoEvents() }
+                Start-Sleep -Milliseconds 800
+                $hk = [Microsoft.Win32.Registry]::CurrentUser
+                foreach ($p in @("$($script:JoyPropsBase)\DirectInput", "$($script:JoyPropsBase)\Joystick", 'System\CurrentControlSet\Control\MediaResources\Joystick')) {
+                    try { $hk.DeleteSubKeyTree($p, $false); Write-Log "Reset all DirectInput data: deleted HKCU\$p." } catch { Write-Log "Reset all DirectInput data: couldn't delete HKCU\$($p): $($_.Exception.Message)" }
+                }
+                [void](Invoke-DiHelper 'notify')
+                $n = 0
+                foreach ($d in $order) {
+                    $n++
+                    $script:UI.StatusText.Text = "Rebuilding ($n of $($order.Count)): $($d.ActualProductName)"
+                    Enable-PnpDevice -InstanceId ([string]$d.InstanceId) -Confirm:$false -ErrorAction SilentlyContinue
+                    $until = [DateTime]::UtcNow.AddMilliseconds(2500)
+                    while ([DateTime]::UtcNow -lt $until) { [System.Windows.Forms.Application]::DoEvents(); Start-Sleep -Milliseconds 25 }
+                    # Let DirectInput register this one before the next arrives
+                    [void](Get-DirectInputVidPids -Fresh)
+                }
+            } finally { Clear-Busy 'Game controller data reset.' }
+        } finally {
+            if ($apps.Count) { $state.Reopened = @(Restore-ControllerGrabbers $apps) }
+        }
+    }
+    $di = Get-DirectInputVidPids -Fresh
+    $lines = @()
+    foreach ($d in $order) {
+        $ok = ($null -ne $di -and @($di | Where-Object { $_ -eq ([string]$d.VidPid).ToUpperInvariant() }).Count -gt 0)
+        $lines += "$($d.ActualProductName): $(if ($ok) { 'games see it' } else { 'still NOT seen by games' })"
+    }
+    if (@($state.Reopened).Count) { $lines += "`nReopened: $(@($state.Reopened) -join ', ')" }
+    if (@($lines | Where-Object { $_ -match 'NOT seen' }).Count) { $lines += "`nRestart Windows once and check again: some of this data is only reloaded at sign-in." }
+    Write-Log "Reset all DirectInput data finished. $($lines -join ' | ')"
+    [void][System.Windows.Forms.MessageBox]::Show(($lines -join "`n"), "$($script:AppName) - Reset finished")
+}
+
 # Lists USB / HID devices Windows remembers but that aren't connected, and removes the ones you tick
 # ---------- Unplug & clean up: remove every remembered entry of one controller, then plug it back in ----------
 function Get-DeviceNodesFor([string]$VidPid, [bool]$AnyPid, [bool]$PresentOnly) {
@@ -8007,8 +8073,9 @@ function Initialize-ManagerWindow {
     $ui.IdMoveTo.SelectedIndex = 0
     $ui.BtnIdMove = New-UiButton 'Move / swap' 322 $y1 110 30 'Bottom,Left'
     $ui.BtnIdClear = New-UiButton 'Clear ID' 438 $y1 100 30 'Bottom,Left'
-    $ui.BtnIdReset = New-UiButton 'Reset cache for this controller' 544 $y1 220 30 'Bottom,Left'
-    $ui.BtnIdDiag = New-UiButton 'Diagnose' 770 $y1 100 30 'Bottom,Left'
+    $ui.BtnIdReset = New-UiButton 'Reset cache' 544 $y1 100 30 'Bottom,Left'
+    $ui.BtnIdDiag = New-UiButton 'Diagnose' 650 $y1 96 30 'Bottom,Left'
+    $ui.BtnIdResetAll = New-UiButton 'Reset all DirectInput data' 752 $y1 190 30 'Bottom,Left'
     $ui.BtnIdFix = New-UiButton 'Fix problems' ($W - 152) $y1 140 30 'Bottom,Right' $true
 
     $y2 = $H - 108
@@ -8023,7 +8090,7 @@ function Initialize-ManagerWindow {
 
     $ui.IdTips = New-UiLabel "Tips: activate the profile that uses a controller before fixing it (disabled controllers can't be tested). IDs are stored per controller model, so two identical controllers can't be told apart. Moving IDs can change which controller a game treats as joystick 1, so check your bindings afterwards." 12 ($H - 64) ($W - 24) 54 'Bottom,Left,Right'
     $ui.IdTips.ForeColor = $script:Theme.Muted
-    $cIds.Controls.AddRange(@($ih, $ui.IdList, $ui.IdProblems, $ui.IdShowEmpty, $ui.IdUserNote, $ui.BtnIdRefresh, $lmv, $ui.IdMoveTo, $ui.BtnIdMove, $ui.BtnIdClear, $ui.BtnIdReset, $ui.BtnIdDiag, $ui.BtnIdFix, $lr, $ui.BtnIdReconnect, $ui.BtnIdRebuild, $ui.BtnIdGhosts, $ui.BtnIdUnplug, $ui.BtnIdRestore, $ui.BtnIdBackups, $ui.BtnIdJoyCpl, $ui.IdTips))
+    $cIds.Controls.AddRange(@($ih, $ui.IdList, $ui.IdProblems, $ui.IdShowEmpty, $ui.IdUserNote, $ui.BtnIdRefresh, $lmv, $ui.IdMoveTo, $ui.BtnIdMove, $ui.BtnIdClear, $ui.BtnIdReset, $ui.BtnIdDiag, $ui.BtnIdResetAll, $ui.BtnIdFix, $lr, $ui.BtnIdReconnect, $ui.BtnIdRebuild, $ui.BtnIdGhosts, $ui.BtnIdUnplug, $ui.BtnIdRestore, $ui.BtnIdBackups, $ui.BtnIdJoyCpl, $ui.IdTips))
     $ui.IdList.Size = UiSz ($W - 24) ($H - 260 - 48 - 8)
 
     # Dock every canvas into its page now that all controls are placed
@@ -8251,6 +8318,7 @@ function Register-ManagerEvents {
         if ($r -and $r.VidPid) { Invoke-JoyIdAction { Reset-DirectInputCache @($r.VidPid) } }
     })
     $ui.BtnIdFix.Add_Click({ Invoke-JoyIdAction { Invoke-JoyIdFix } })
+    $ui.BtnIdResetAll.Add_Click({ Invoke-JoyIdAction { Reset-AllDirectInputData } })
     $ui.BtnIdDiag.Add_Click({
         $r = Get-SelectedJoyIdRow
         if ($r -and $r.VidPid) { try { Invoke-ControllerDiagnosis $r } catch { Write-Log "Diagnose failed: $($_.Exception.Message)"; [void][System.Windows.Forms.MessageBox]::Show("Diagnose failed: $($_.Exception.Message)", $script:AppName) } }
