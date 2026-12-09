@@ -36,7 +36,7 @@
 #>
 
 # Bump this before publishing a new release: running copies compare it with the published script to detect updates.
-$script:AppVersion  = '6.3.2'
+$script:AppVersion  = '6.3.3'
 $script:AppName     = 'Controller Profile Monitor'
 # Published copy of this script, used by Check for Updates (and as the install source when run via irm | iex).
 $script:RepoScriptUrl = 'https://raw.githubusercontent.com/ranalli/Hardware-Profile-Switcher/refs/heads/main/ControllerProfileMonitor.ps1'
@@ -1931,9 +1931,9 @@ public static class JoyIdProbe
 }
 
 # ---------- DirectInput enumeration + HID open test (what games actually see) ----------
-$script:DiApiOk = $false
-try {
-    Add-Type -Language CSharp -IgnoreWarnings -ErrorAction Stop -TypeDefinition @'
+# This C# is NOT loaded into the app. A DirectInput driver fault would kill the whole process with no error,
+# so it runs in a short-lived helper process (Invoke-DiHelper) and only its text output comes back.
+$script:DiProbeSource = @'
 using System;
 using System.Collections.Generic;
 using System.Runtime.InteropServices;
@@ -2031,10 +2031,6 @@ public static class DiProbe
     }
 }
 '@
-    $script:DiApiOk = $true
-} catch {
-    $script:DiApiError = $_.Exception.Message
-}
 
 # ---------- Paths & Logging ----------
 $baseDir = if ($script:SourceScriptPath) { Split-Path -Parent $script:SourceScriptPath } else { $script:AppDir }
@@ -4312,7 +4308,7 @@ function Invoke-ControllerReconnect([object[]]$Devices, [int]$DelayMs = 1500, [s
             while ([DateTime]::UtcNow -lt $until) { [System.Windows.Forms.Application]::DoEvents(); Start-Sleep -Milliseconds 25 }
         }
         if ($script:JoyIdApiOk) { [JoyIdProbe]::NotifyChanged() }
-        [void](Get-DirectInputVidPids)
+        [void](Get-DirectInputVidPids -Fresh)
     } finally { Clear-Busy "$Why finished." }
 }
 
@@ -4487,7 +4483,7 @@ function Invoke-JoyIdFix {
     }
 
     # Report: does DirectInput see the controllers now?
-    $di = Get-DirectInputVidPids
+    $di = Get-DirectInputVidPids -Fresh
     $lines = @()
     if ($null -ne $di) {
         foreach ($d in $reconnect) {
@@ -5498,7 +5494,7 @@ function Request-DeviceScan([bool]$All = $false) {
         Set-ScanIndicators $false $msg
         Fill-ControllerList
         Fill-DeviceList
-        Fill-JoyIdList
+        if ($script:UI.Tabs.SelectedTab -and $script:UI.Tabs.SelectedTab.Name -eq 'Ids') { Fill-JoyIdList }
     }
 }
 
@@ -5974,11 +5970,69 @@ function Get-InteractiveUserWarning {
 
 # ---------- "Why can't games see this controller?" ----------
 # Controllers DirectInput (games, joy.cpl) can see, as VID_xxxx&PID_xxxx strings
-function Get-DirectInputVidPids {
-    if (-not $script:DiApiOk) { return $null }
-    $list = @([DiProbe]::Enumerate())
-    if ([DiProbe]::LastError) { Write-Log "DirectInput check: $([DiProbe]::LastError)" 'Debug' }
-    return ,@($list | ForEach-Object { 'VID_{0:X4}&PID_{1:X4}' -f $_.Vid, $_.Pid })
+$script:DiApiOk = $true
+$script:DiApiError = ''
+$script:DiCache = $null
+$script:DiCacheTime = [DateTime]::MinValue
+
+# Runs the DirectInput helper in its own PowerShell process and returns its output lines (or $null on failure)
+function Invoke-DiHelper([string]$Mode, [string]$DevicePath = '') {
+    $file = Join-Path $script:AppDir 'diprobe.ps1'
+    $text = "param([string]`$Mode, [string]`$DevicePath)`r`n`$src = @'`r`n$($script:DiProbeSource)`r`n'@`r`n" + @'
+try { Add-Type -Language CSharp -IgnoreWarnings -ErrorAction Stop -TypeDefinition $src } catch { "ERR|compile: $($_.Exception.Message)"; exit 2 }
+if ($Mode -eq 'open') {
+    "OPEN|$([DiProbe]::TryOpen($DevicePath, $false))|$([DiProbe]::TryOpen($DevicePath, $true))"
+} else {
+    foreach ($d in @([DiProbe]::Enumerate())) { 'DEV|{0:X4}|{1:X4}|{2}' -f $d.Vid, $d.Pid, $d.Product }
+    if ([DiProbe]::LastError) { "ERR|$([DiProbe]::LastError)" }
+    'DONE'
+}
+'@
+    try {
+        $old = if (Test-Path -LiteralPath $file) { [System.IO.File]::ReadAllText($file) } else { '' }
+        if ($old -ne $text) { [System.IO.File]::WriteAllText($file, $text, (New-Object System.Text.UTF8Encoding($true))) }
+        $psi = New-Object System.Diagnostics.ProcessStartInfo
+        $psi.FileName = Join-Path $PSHOME 'powershell.exe'
+        $psi.Arguments = "-NoProfile -NonInteractive -ExecutionPolicy Bypass -File `"$file`" -Mode $Mode" + $(if ($DevicePath) { " -DevicePath `"$DevicePath`"" } else { '' })
+        $psi.UseShellExecute = $false; $psi.CreateNoWindow = $true; $psi.RedirectStandardOutput = $true
+        $proc = [System.Diagnostics.Process]::Start($psi)
+        $read = $proc.StandardOutput.ReadToEndAsync()
+        $until = [DateTime]::UtcNow.AddSeconds(15)
+        while (-not $proc.HasExited -and [DateTime]::UtcNow -lt $until) { [System.Windows.Forms.Application]::DoEvents(); Start-Sleep -Milliseconds 40 }
+        if (-not $proc.HasExited) {
+            try { $proc.Kill() } catch { }
+            $script:DiApiError = 'the DirectInput check timed out'
+            Write-Log "DirectInput check: helper timed out."
+            return $null
+        }
+        $lines = @(($read.Result -split "`r?`n") | Where-Object { $_ })
+        $code = $proc.ExitCode
+        $proc.Dispose()
+        $err = @($lines | Where-Object { $_ -like 'ERR|*' } | ForEach-Object { $_.Substring(4) })
+        if ($Mode -ne 'open' -and -not ($lines -contains 'DONE')) {
+            $script:DiApiError = if ($err.Count) { $err -join '; ' } else { "the DirectInput check crashed (exit code 0x{0:X8}). A controller driver or hiding tool is faulting inside DirectInput" -f $code }
+            Write-Log "DirectInput check failed: $($script:DiApiError)"
+            return $null
+        }
+        if ($err.Count) { Write-Log "DirectInput check: $($err -join '; ')" 'Debug' }
+        $script:DiApiError = ''
+        return ,$lines
+    } catch {
+        $script:DiApiError = $_.Exception.Message
+        Write-Log "DirectInput check couldn't run: $($_.Exception.Message)"
+        return $null
+    }
+}
+
+# Controllers DirectInput (games, joy.cpl) can see, as VID_xxxx&PID_xxxx strings. $null = check failed.
+function Get-DirectInputVidPids([switch]$Fresh) {
+    if (-not $Fresh -and $null -ne $script:DiCache -and ([DateTime]::UtcNow - $script:DiCacheTime).TotalSeconds -lt 5) { return ,$script:DiCache }
+    $lines = Invoke-DiHelper 'enum'
+    if ($null -eq $lines) { $script:DiCache = $null; return $null }
+    $list = @($lines | Where-Object { $_ -like 'DEV|*' } | ForEach-Object { $x = $_ -split '\|'; "VID_$($x[1])&PID_$($x[2])" })
+    $script:DiCache = $list
+    $script:DiCacheTime = [DateTime]::UtcNow
+    return ,$list
 }
 
 function Get-HidInterfacePath([string]$InstanceId) {
@@ -6005,9 +6059,10 @@ function Invoke-ControllerDiagnosis($Row) {
         $out.Add('')
 
         # 1. DirectInput: the real "can games see it" test
-        $di = Get-DirectInputVidPids
+        $di = Get-DirectInputVidPids -Fresh
         if ($null -eq $di) {
-            $out.Add("[?] DirectInput check unavailable: $($script:DiApiError)")
+            $out.Add("[PROBLEM] DirectInput check failed: $($script:DiApiError)")
+            if ($script:DiApiError -match 'crashed') { $causes.Add('DirectInput itself crashes while listing controllers. A faulty controller driver, vJoy, or a hiding tool is the usual cause; games will fail the same way. Check the filter drivers below and HidHide.') }
         } else {
             $seen = @($di | Where-Object { $_ -eq $vp }).Count
             $out.Add("DirectInput (games, joy.cpl) sees $(@($di).Count) controller(s): $((@($di | Select-Object -Unique)) -join ', ')")
@@ -6016,11 +6071,13 @@ function Invoke-ControllerDiagnosis($Row) {
         }
         $out.Add('')
 
-        if ($d -and $d.Status -eq 'Enabled' -and $script:DiApiOk -and $d.InstanceId -match '^HID\\') {
+        if ($d -and $d.Status -eq 'Enabled' -and $d.InstanceId -match '^HID\\') {
             # 2. Can the HID device be opened the way DirectInput opens it?
             $path = Get-HidInterfacePath $d.InstanceId
-            $q = [DiProbe]::TryOpen($path, $false)
-            $rw = [DiProbe]::TryOpen($path, $true)
+            $open = Invoke-DiHelper 'open' $path
+            $parts = @(@($open) | Where-Object { $_ -like 'OPEN|*' } | Select-Object -First 1 | ForEach-Object { $_ -split '\|' })
+            $q = if ($parts.Count -ge 3) { [int]$parts[1] } else { -1 }
+            $rw = if ($parts.Count -ge 3) { [int]$parts[2] } else { -1 }
             $out.Add("Open test: query=$q, read/write=$rw  (0 = fine)")
             if ($q -ne 0) { $out.Add("[?] Couldn't open the device path at all (error $q).") }
             elseif ($rw -eq 32) { $out.Add('[PROBLEM] Another program has the controller open exclusively (sharing violation).'); $causes.Add('Another program holds the controller exclusively. Close the VPC Configuration tool, JoyToKey, Steam, Joystick Gremlin and similar tools, then click Reconnect controllers.') }
@@ -6165,6 +6222,7 @@ function Fill-JoyIdList {
     $res = @($rows | Where-Object { $_.Kind -eq 'Reserved' })
     $lines = @()
     if (-not $script:JoyIdApiOk) { $lines += "Windows' joystick check couldn't be loaded, so IDs are listed without testing them." }
+    if ($script:DiApiError) { $lines += "DirectInput check failed: $($script:DiApiError)." }
     $badNames = (@($bad | ForEach-Object { $_.Name }) | Select-Object -Unique) -join ', '
     if (@($bad | Where-Object { $_.Kind -eq 'Broken' }).Count -gt 0) { $lines += "Controller(s) with a broken ID: $badNames. Click Fix problems." }
     elseif ($bad.Count -gt 0) { $lines += "Games can't see: $badNames. Click Fix problems (it closes tools such as JoyToKey and the VPC software, reconnects the controller, then reopens your profile's apps). If that doesn't help, click Diagnose." }
