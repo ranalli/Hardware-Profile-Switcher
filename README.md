@@ -2,7 +2,7 @@
 
 A lightweight Windows system tray utility that automatically manages custom HID game controller profiles (such as VIRPIL, Simucube, or Heusinkveld setups), companion apps (such as **JoyToKey**, **SimHub**, or **VoiceAttack**), Windows default audio devices, and microphone hotkeys based on which trigger executables are running.
 
-**Current version: 6.6.3**
+**Current version: 6.7.0**
 
 ## Features
 
@@ -223,6 +223,18 @@ The tab lists Windows' ID table (IDs 1-16) plus every other connected game contr
 | **ID CLASH** | The controller has the same saved joystick ID as another connected controller. DirectInput then shows only one of them, so it disappears from games and `joy.cpl` while the other one is connected. **Fix problems** gives it a free ID. |
 | **Disabled - but Windows still sees …** | The controller is disabled by a profile, but another interface of the same USB device is still active, so Windows still uses its ID. The row names that interface. |
 | **Reserved** | The controller is disabled by a profile, so it can't be tested. It is never changed automatically. Activate the profile that uses it to check it. |
+
+**Repair & reboot (start here)**
+
+This one button runs the steps that fix controllers missing from games and joy.cpl. It works on every *enabled* controller that games can't see, so activate the profile that uses the missing controller first, or use **Enable all controllers** on the Controller Test tab. It then:
+
+1. Closes controller tools such as SimHub, JoyToKey and the VPC software.
+2. Removes the controller's leftover device entries from ports it used before.
+3. Resets Windows' saved data for that model: the DirectInput record, the OEM settings (including any `OEMData` flags that can hide a device), and its joystick ID slots.
+4. Reconnects it. If a second interface of the same device (such as a dash's lights) took the joystick's registration, it re-registers the joystick.
+5. Shows which controllers games now see, and asks **Restart Windows now? Yes / No**. Some of this data is only reloaded at startup. Choosing **No** reopens your profile's apps.
+
+Everything is backed up first. Calibration done in joy.cpl for these controllers is reset; calibration in the maker's software isn't.
 
 **Fixing IDs**
 
