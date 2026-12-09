@@ -36,7 +36,7 @@
 #>
 
 # Bump this before publishing a new release: running copies compare it with the published script to detect updates.
-$script:AppVersion  = '6.2.0'
+$script:AppVersion  = '6.2.1'
 $script:AppName     = 'Controller Profile Monitor'
 # Published copy of this script, used by Check for Updates (and as the install source when run via irm | iex).
 $script:RepoScriptUrl = 'https://raw.githubusercontent.com/ranalli/Hardware-Profile-Switcher/refs/heads/main/ControllerProfileMonitor.ps1'
@@ -4927,7 +4927,10 @@ function Get-CheckedControllerOrder {
 
 function Update-ControllerOrderNumbers {
     $n = 0
-    foreach ($it in $script:UI.CtlList.Items) {
+    $lv = $script:UI.CtlList
+    for ($i = 0; $i -lt $lv.Items.Count; $i++) {
+        $it = $lv.Items[$i]
+        if (-not $it -or -not $it.SubItems -or $it.SubItems.Count -eq 0) { continue }
         if ($it.Checked) { $n++; $it.SubItems[0].Text = [string]$n } else { $it.SubItems[0].Text = '' }
     }
 }
@@ -6512,7 +6515,9 @@ function Register-ManagerEvents {
 
     # ----- Controllers page -----
     $ui.CtlList.Add_ItemChecked({
-        if ($script:UI.SuppressCheck) { return }
+        param($s, $e)
+        # Windows replays every tick while it creates the list on screen (first visit to the tab): not a user change
+        if ($script:UI.SuppressCheck -or -not $s.Created) { return }
         $script:UI.CtlDirty = $true
         Update-ControllerOrderNumbers
     })
@@ -6660,12 +6665,13 @@ function Register-ManagerEvents {
     })
     $ui.TweakList.Add_ItemCheck({
         param($s, $e)
-        if ($script:UI.SuppressTweak) { return }
+        if ($script:UI.SuppressTweak -or -not $s.Created) { return }
         if ($script:UI.TweakDblClick -or $script:UI.TweakBusy) { $e.NewValue = $e.CurrentValue }
     })
     $ui.TweakList.Add_ItemChecked({
         param($s, $e)
-        if ($script:UI.SuppressTweak -or $script:UI.TweakBusy) { return }
+        # Never apply a tweak because Windows replayed a tick while creating the list
+        if ($script:UI.SuppressTweak -or $script:UI.TweakBusy -or -not $s.Created -or -not $e.Item -or -not $e.Item.Tag) { return }
         Set-TweakFromItem $e.Item
     })
     $ui.BtnTweakRevert.Add_Click({ Undo-AllTweaks })
