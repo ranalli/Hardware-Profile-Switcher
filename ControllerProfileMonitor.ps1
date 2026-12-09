@@ -11,6 +11,9 @@
   - System-wide tweaks (Tweaks tab) with backup and revert: Game Mode, Game DVR off, MMCSS games priority, network
     throttling off, Nagle off, USB selective suspend off, mouse acceleration off, Ultimate Performance plan.
   - Import / export profiles, duplicate, reorder, profile change notifications.
+  - Controller Test tab: live stick plots, every axis (with range reached and jitter), hats, a button grid that tracks
+    which buttons have been tested, report rate, an input event list (optionally with keyboard/mouse keys), and a
+    rumble test for Xbox-style controllers. Reads raw HID input, so it works while a game has focus.
   - Create custom named profiles (e.g., Space, Racing, Flight, Arcade).
   - Select specific game controllers by their actual USB/bus-reported product names for any profile.
   - Assign trigger executables (.exe) to automatically activate a profile when launched.
@@ -33,7 +36,7 @@
 #>
 
 # Bump this before publishing a new release: running copies compare it with the published script to detect updates.
-$script:AppVersion  = '6.1.3'
+$script:AppVersion  = '6.1.4'
 $script:AppName     = 'Controller Profile Monitor'
 # Published copy of this script, used by Check for Updates (and as the install source when run via irm | iex).
 $script:RepoScriptUrl = 'https://raw.githubusercontent.com/ranalli/Hardware-Profile-Switcher/refs/heads/main/ControllerProfileMonitor.ps1'
@@ -379,11 +382,21 @@ public static class PushToTalk
         }
     }
 
+    // Key/mouse-button feed for the Test tab (only collected while that tab asks for it)
+    public static bool KeyEventsEnabled;
+    static readonly List<int> keyEvents = new List<int>();
+
+    public static int[] DrainKeyEvents()
+    {
+        lock (sync) { int[] a = keyEvents.ToArray(); keyEvents.Clear(); return a; }
+    }
+
     static void OnInput(int vk, bool isDown)
     {
         if (vk <= 0 || vk > 255) return;
         lock (sync)
         {
+            if (KeyEventsEnabled && keyDown[vk] != isDown && keyEvents.Count < 2000) keyEvents.Add(isDown ? vk : -vk);
             if (isDown)
             {
                 if (capturing)
@@ -897,6 +910,856 @@ public class PttCaptureForm : Form
 }
 '@
 
+# ---------- Controller test: raw HID input + XInput, read directly (works while a game has focus) ----------
+# Compiled separately and inside try/catch: if it fails, only the Test tab is unavailable.
+$script:JoySource = @'
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.Drawing;
+using System.Drawing.Drawing2D;
+using System.Runtime.InteropServices;
+using System.Text;
+using System.Windows.Forms;
+
+public class JoyAxis
+{
+    public string Name;
+    public ushort UsagePage;
+    public ushort Usage;
+    public ushort LinkCollection;
+    public byte ReportId;
+    public int BitSize;
+    public int Min;
+    public int Max;
+    public int Value;
+    public bool HasValue;
+    public int SeenMin;
+    public int SeenMax;
+    public int Noise;
+    internal int WinMin;
+    internal int WinMax;
+    internal long WinStart;
+}
+
+public class JoyDevice
+{
+    public string Key;
+    public string Name;
+    public string Path;
+    public string InstanceId;
+    public int Vid;
+    public int Pid;
+    public bool IsXInput;
+    public int XIndex;
+    public bool Connected = true;
+    public List<JoyAxis> Axes = new List<JoyAxis>();
+    public List<JoyAxis> Hats = new List<JoyAxis>();
+    public int[] HatAngles = new int[0];
+    public bool[] Buttons = new bool[0];
+    public bool[] Tested = new bool[0];
+    public string[] ButtonNames = new string[0];
+    public double Hz;
+    public long Reports;
+    internal IntPtr Handle;
+    internal IntPtr Preparsed;
+    internal bool UsesReportIds;
+    internal int[] ButtonReport = new int[0];
+    internal Dictionary<int, int> UsageToIndex = new Dictionary<int, int>();
+    internal long RateStart;
+    internal long RateCount;
+    internal uint XPacket;
+}
+
+public class JoyMonitor : NativeWindow
+{
+    [StructLayout(LayoutKind.Sequential)]
+    struct RawInputDevice { public ushort UsagePage; public ushort Usage; public uint Flags; public IntPtr Target; }
+    [StructLayout(LayoutKind.Sequential)]
+    struct RawInputDeviceList { public IntPtr Device; public uint Type; }
+    [StructLayout(LayoutKind.Sequential)]
+    struct XState { public uint Packet; public ushort Buttons; public byte LT; public byte RT; public short LX; public short LY; public short RX; public short RY; }
+    [StructLayout(LayoutKind.Sequential)]
+    struct XVibration { public ushort Left; public ushort Right; }
+
+    [DllImport("user32.dll", SetLastError = true)] static extern bool RegisterRawInputDevices(RawInputDevice[] devices, uint count, uint size);
+    [DllImport("user32.dll", SetLastError = true)] static extern uint GetRawInputDeviceList([Out] RawInputDeviceList[] list, ref uint count, uint size);
+    [DllImport("user32.dll", SetLastError = true, EntryPoint = "GetRawInputDeviceInfoW")] static extern uint GetRawInputDeviceInfo(IntPtr device, uint command, IntPtr data, ref uint size);
+    [DllImport("user32.dll", SetLastError = true, CharSet = CharSet.Unicode, EntryPoint = "GetRawInputDeviceInfoW")] static extern uint GetRawInputDeviceName(IntPtr device, uint command, StringBuilder data, ref uint size);
+    [DllImport("user32.dll", SetLastError = true)] static extern uint GetRawInputData(IntPtr rawInput, uint command, IntPtr data, ref uint size, uint headerSize);
+    [DllImport("hid.dll")] static extern int HidP_GetCaps(IntPtr preparsed, byte[] caps);
+    [DllImport("hid.dll")] static extern int HidP_GetButtonCaps(int reportType, byte[] caps, ref ushort length, IntPtr preparsed);
+    [DllImport("hid.dll")] static extern int HidP_GetValueCaps(int reportType, byte[] caps, ref ushort length, IntPtr preparsed);
+    [DllImport("hid.dll")] static extern int HidP_GetUsages(int reportType, ushort usagePage, ushort linkCollection, [Out] ushort[] usages, ref uint usageLength, IntPtr preparsed, byte[] report, uint reportLength);
+    [DllImport("hid.dll")] static extern int HidP_GetUsageValue(int reportType, ushort usagePage, ushort linkCollection, ushort usage, out uint value, IntPtr preparsed, byte[] report, uint reportLength);
+    [DllImport("hid.dll", CharSet = CharSet.Unicode)] static extern bool HidD_GetProductString(IntPtr file, StringBuilder buffer, int length);
+    [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)] static extern IntPtr CreateFile(string name, uint access, uint share, IntPtr security, uint creation, uint flags, IntPtr template);
+    [DllImport("kernel32.dll")] static extern bool CloseHandle(IntPtr handle);
+    [DllImport("xinput1_4.dll")] static extern int XInputGetState(int index, out XState state);
+    [DllImport("xinput1_4.dll")] static extern int XInputSetState(int index, ref XVibration vibration);
+
+    const int WM_INPUT = 0x00FF, WM_INPUT_DEVICE_CHANGE = 0x00FE;
+    const uint RID_INPUT = 0x10000003, RIDI_DEVICENAME = 0x20000007, RIDI_DEVICEINFO = 0x2000000B, RIDI_PREPARSEDDATA = 0x20000005;
+    const uint RIDEV_REMOVE = 0x1, RIDEV_INPUTSINK = 0x100, RIDEV_DEVNOTIFY = 0x2000;
+    const int HIDP_STATUS_SUCCESS = 0x00110000;
+    static readonly ushort[] WatchedUsages = new ushort[] { 4, 5, 8 };   // joystick, gamepad, multi-axis controller
+
+    static JoyMonitor instance;
+    static readonly Dictionary<IntPtr, JoyDevice> devices = new Dictionary<IntPtr, JoyDevice>();
+    static readonly JoyDevice[] xdevs = new JoyDevice[4];
+    static readonly List<string> events = new List<string>();
+    static readonly List<System.Threading.Timer> rumbleTimers = new List<System.Threading.Timer>();
+    static readonly Stopwatch clock = Stopwatch.StartNew();
+    static bool xinputOk = true;
+    public static int Version;
+    public static string LastError = "";
+    public static bool Running { get { return instance != null; } }
+
+    public static bool Start()
+    {
+        if (instance != null) return true;
+        try
+        {
+            instance = new JoyMonitor();
+            instance.CreateHandle(new CreateParams());
+            RawInputDevice[] reg = new RawInputDevice[WatchedUsages.Length];
+            for (int i = 0; i < WatchedUsages.Length; i++)
+            {
+                reg[i].UsagePage = 1; reg[i].Usage = WatchedUsages[i];
+                reg[i].Flags = RIDEV_INPUTSINK | RIDEV_DEVNOTIFY; reg[i].Target = instance.Handle;
+            }
+            if (!RegisterRawInputDevices(reg, (uint)reg.Length, (uint)Marshal.SizeOf(typeof(RawInputDevice))))
+                LastError = "RegisterRawInputDevices failed (error " + Marshal.GetLastWin32Error() + ")";
+            EnumerateExisting();
+            Version++;
+            return true;
+        }
+        catch (Exception ex) { LastError = ex.Message; return false; }
+    }
+
+    public static void Stop()
+    {
+        if (instance == null) return;
+        try
+        {
+            RawInputDevice[] reg = new RawInputDevice[WatchedUsages.Length];
+            for (int i = 0; i < WatchedUsages.Length; i++) { reg[i].UsagePage = 1; reg[i].Usage = WatchedUsages[i]; reg[i].Flags = RIDEV_REMOVE; reg[i].Target = IntPtr.Zero; }
+            RegisterRawInputDevices(reg, (uint)reg.Length, (uint)Marshal.SizeOf(typeof(RawInputDevice)));
+            instance.DestroyHandle();
+        }
+        catch { }
+        foreach (JoyDevice d in devices.Values) { if (d.Preparsed != IntPtr.Zero) { Marshal.FreeHGlobal(d.Preparsed); d.Preparsed = IntPtr.Zero; } }
+        devices.Clear();
+        for (int i = 0; i < 4; i++) xdevs[i] = null;
+        instance = null;
+        Version++;
+    }
+
+    static void EnumerateExisting()
+    {
+        uint count = 0;
+        uint size = (uint)Marshal.SizeOf(typeof(RawInputDeviceList));
+        GetRawInputDeviceList(null, ref count, size);
+        if (count == 0) return;
+        RawInputDeviceList[] list = new RawInputDeviceList[count];
+        if (GetRawInputDeviceList(list, ref count, size) == unchecked((uint)-1)) return;
+        for (int i = 0; i < count; i++) { if (list[i].Type == 2) { try { AddDevice(list[i].Device); } catch { } } }
+    }
+
+    static string AxisName(ushort page, ushort usage)
+    {
+        if (page == 1)
+        {
+            switch (usage)
+            {
+                case 0x30: return "X";
+                case 0x31: return "Y";
+                case 0x32: return "Z";
+                case 0x33: return "Rx";
+                case 0x34: return "Ry";
+                case 0x35: return "Rz";
+                case 0x36: return "Slider";
+                case 0x37: return "Dial";
+                case 0x38: return "Wheel";
+            }
+        }
+        if (page == 2)
+        {
+            switch (usage)
+            {
+                case 0xBA: return "Rudder";
+                case 0xBB: return "Throttle";
+                case 0xC4: return "Accelerator";
+                case 0xC5: return "Brake";
+                case 0xC6: return "Clutch";
+                case 0xC8: return "Steering";
+            }
+            return "Sim 0x" + usage.ToString("X2");
+        }
+        return "0x" + page.ToString("X2") + ":0x" + usage.ToString("X2");
+    }
+
+    static void AddDevice(IntPtr h)
+    {
+        if (devices.ContainsKey(h)) return;
+        int vid = 0, pid = 0; ushort page = 0, usage = 0;
+        uint size = 32;
+        IntPtr info = Marshal.AllocHGlobal(32);
+        try
+        {
+            Marshal.WriteInt32(info, 0, 32);
+            if (GetRawInputDeviceInfo(h, RIDI_DEVICEINFO, info, ref size) == unchecked((uint)-1)) return;
+            if (Marshal.ReadInt32(info, 4) != 2) return;
+            vid = Marshal.ReadInt32(info, 8); pid = Marshal.ReadInt32(info, 12);
+            page = (ushort)Marshal.ReadInt16(info, 20); usage = (ushort)Marshal.ReadInt16(info, 22);
+        }
+        finally { Marshal.FreeHGlobal(info); }
+        if (page != 1 || Array.IndexOf(WatchedUsages, usage) < 0) return;
+
+        JoyDevice d = new JoyDevice();
+        d.Handle = h; d.Vid = vid & 0xFFFF; d.Pid = pid & 0xFFFF;
+        d.Key = "HID:" + h.ToInt64().ToString("X");
+
+        uint chars = 0;
+        GetRawInputDeviceName(h, RIDI_DEVICENAME, null, ref chars);
+        if (chars > 0)
+        {
+            StringBuilder sb = new StringBuilder((int)chars + 2);
+            if (GetRawInputDeviceName(h, RIDI_DEVICENAME, sb, ref chars) != unchecked((uint)-1)) d.Path = sb.ToString();
+        }
+        if (!string.IsNullOrEmpty(d.Path))
+        {
+            string p = d.Path;
+            if (p.StartsWith(@"\\?\")) p = p.Substring(4);
+            int brace = p.IndexOf("#{");
+            if (brace > 0) p = p.Substring(0, brace);
+            d.InstanceId = p.Replace('#', '\\').ToUpperInvariant();
+            IntPtr file = CreateFile(d.Path, 0, 3, IntPtr.Zero, 3, 0, IntPtr.Zero);
+            if (file != IntPtr.Zero && file != new IntPtr(-1))
+            {
+                StringBuilder name = new StringBuilder(128);
+                if (HidD_GetProductString(file, name, 256)) d.Name = name.ToString().Trim();
+                CloseHandle(file);
+            }
+        }
+        if (string.IsNullOrEmpty(d.Name)) d.Name = "Controller " + d.Vid.ToString("X4") + ":" + d.Pid.ToString("X4");
+
+        uint psize = 0;
+        GetRawInputDeviceInfo(h, RIDI_PREPARSEDDATA, IntPtr.Zero, ref psize);
+        if (psize == 0) return;
+        d.Preparsed = Marshal.AllocHGlobal((int)psize);
+        if (GetRawInputDeviceInfo(h, RIDI_PREPARSEDDATA, d.Preparsed, ref psize) == unchecked((uint)-1)) { Marshal.FreeHGlobal(d.Preparsed); return; }
+
+        byte[] caps = new byte[64];
+        if (HidP_GetCaps(d.Preparsed, caps) != HIDP_STATUS_SUCCESS) { Marshal.FreeHGlobal(d.Preparsed); return; }
+        ushort nBtn = BitConverter.ToUInt16(caps, 46);
+        ushort nVal = BitConverter.ToUInt16(caps, 48);
+
+        // Buttons (usage page 9): numbered in usage order, so Button 1 = usage 1
+        List<int> usages = new List<int>();
+        Dictionary<int, int> usageReport = new Dictionary<int, int>();
+        if (nBtn > 0)
+        {
+            byte[] bc = new byte[72 * nBtn];
+            ushort len = nBtn;
+            if (HidP_GetButtonCaps(0, bc, ref len, d.Preparsed) == HIDP_STATUS_SUCCESS)
+            {
+                for (int i = 0; i < len; i++)
+                {
+                    int o = i * 72;
+                    ushort bpage = BitConverter.ToUInt16(bc, o);
+                    if (bpage != 9) continue;
+                    byte rid = bc[o + 2];
+                    if (rid != 0) d.UsesReportIds = true;
+                    bool isRange = bc[o + 12] != 0;
+                    int umin = BitConverter.ToUInt16(bc, o + 56);
+                    int umax = isRange ? BitConverter.ToUInt16(bc, o + 58) : umin;
+                    for (int u = umin; u <= umax && u - umin < 512; u++)
+                    {
+                        if (!usageReport.ContainsKey(u)) { usages.Add(u); usageReport[u] = rid; }
+                    }
+                }
+            }
+        }
+        usages.Sort();
+        d.Buttons = new bool[usages.Count];
+        d.Tested = new bool[usages.Count];
+        d.ButtonNames = new string[usages.Count];
+        d.ButtonReport = new int[usages.Count];
+        for (int i = 0; i < usages.Count; i++)
+        {
+            d.UsageToIndex[usages[i]] = i;
+            d.ButtonNames[i] = (i + 1).ToString();
+            d.ButtonReport[i] = usageReport[usages[i]];
+        }
+
+        // Axes and hat switches
+        if (nVal > 0)
+        {
+            byte[] vc = new byte[72 * nVal];
+            ushort len = nVal;
+            if (HidP_GetValueCaps(0, vc, ref len, d.Preparsed) == HIDP_STATUS_SUCCESS)
+            {
+                for (int i = 0; i < len; i++)
+                {
+                    int o = i * 72;
+                    ushort vpage = BitConverter.ToUInt16(vc, o);
+                    byte rid = vc[o + 2];
+                    if (rid != 0) d.UsesReportIds = true;
+                    ushort link = BitConverter.ToUInt16(vc, o + 6);
+                    bool isRange = vc[o + 12] != 0;
+                    int bits = BitConverter.ToUInt16(vc, o + 18);
+                    int count = BitConverter.ToUInt16(vc, o + 20);
+                    int lmin = BitConverter.ToInt32(vc, o + 40);
+                    int lmax = BitConverter.ToInt32(vc, o + 44);
+                    int umin = BitConverter.ToUInt16(vc, o + 56);
+                    int umax = isRange ? BitConverter.ToUInt16(vc, o + 58) : umin;
+                    if (count > 1 && !isRange) continue;
+                    if (lmax < lmin) { lmin = 0; lmax = bits >= 31 ? int.MaxValue : (1 << bits) - 1; }
+                    for (int u = umin; u <= umax && u - umin < 32; u++)
+                    {
+                        bool hat = (vpage == 1 && u == 0x39);
+                        bool axis = (vpage == 1 && u >= 0x30 && u <= 0x38) || vpage == 2;
+                        if (!hat && !axis) continue;
+                        JoyAxis a = new JoyAxis();
+                        a.UsagePage = vpage; a.Usage = (ushort)u; a.LinkCollection = link; a.ReportId = rid;
+                        a.BitSize = bits; a.Min = lmin; a.Max = lmax;
+                        a.Name = hat ? "Hat" : AxisName(vpage, (ushort)u);
+                        if (hat) d.Hats.Add(a); else d.Axes.Add(a);
+                    }
+                }
+            }
+        }
+        d.Axes.Sort(delegate(JoyAxis x, JoyAxis y) { int c = x.UsagePage.CompareTo(y.UsagePage); return c != 0 ? c : x.Usage.CompareTo(y.Usage); });
+        Dictionary<string, int> seen = new Dictionary<string, int>();
+        foreach (JoyAxis a in d.Axes)
+        {
+            int n;
+            if (seen.TryGetValue(a.Name, out n)) { seen[a.Name] = n + 1; a.Name = a.Name + " " + (n + 1); }
+            else seen[a.Name] = 1;
+        }
+        d.HatAngles = new int[d.Hats.Count];
+        for (int i = 0; i < d.HatAngles.Length; i++) d.HatAngles[i] = -1;
+        d.RateStart = clock.ElapsedMilliseconds;
+        devices[h] = d;
+        Version++;
+        AddEvent(d, "connected (" + d.Axes.Count + " axes, " + d.Buttons.Length + " buttons, " + d.Hats.Count + " hats)");
+    }
+
+    static void RemoveDevice(IntPtr h)
+    {
+        JoyDevice d;
+        if (!devices.TryGetValue(h, out d)) return;
+        d.Connected = false;
+        if (d.Preparsed != IntPtr.Zero) { Marshal.FreeHGlobal(d.Preparsed); d.Preparsed = IntPtr.Zero; }
+        devices.Remove(h);
+        Version++;
+        AddEvent(d, "disconnected");
+    }
+
+    protected override void WndProc(ref Message m)
+    {
+        if (m.Msg == WM_INPUT) { try { OnRawInput(m.LParam); } catch { } }
+        else if (m.Msg == WM_INPUT_DEVICE_CHANGE)
+        {
+            try
+            {
+                int what = m.WParam.ToInt32();
+                if (what == 1) AddDevice(m.LParam); else if (what == 2) RemoveDevice(m.LParam);
+            }
+            catch { }
+        }
+        base.WndProc(ref m);
+    }
+
+    static void OnRawInput(IntPtr raw)
+    {
+        uint header = (uint)(8 + IntPtr.Size * 2);
+        uint size = 0;
+        GetRawInputData(raw, RID_INPUT, IntPtr.Zero, ref size, header);
+        if (size == 0) return;
+        IntPtr buf = Marshal.AllocHGlobal((int)size);
+        try
+        {
+            if (GetRawInputData(raw, RID_INPUT, buf, ref size, header) != size) return;
+            if (Marshal.ReadInt32(buf, 0) != 2) return;
+            IntPtr hdev = Marshal.ReadIntPtr(buf, 8);
+            JoyDevice d;
+            if (!devices.TryGetValue(hdev, out d))
+            {
+                AddDevice(hdev);
+                if (!devices.TryGetValue(hdev, out d)) return;
+            }
+            int off = (int)header;
+            int sizeHid = Marshal.ReadInt32(buf, off);
+            int count = Marshal.ReadInt32(buf, off + 4);
+            if (sizeHid <= 0 || count <= 0) return;
+            for (int i = 0; i < count; i++)
+            {
+                byte[] report = new byte[sizeHid];
+                Marshal.Copy(IntPtr.Add(buf, off + 8 + i * sizeHid), report, 0, sizeHid);
+                ParseReport(d, report);
+            }
+        }
+        finally { Marshal.FreeHGlobal(buf); }
+    }
+
+    static void CountReport(JoyDevice d, long now)
+    {
+        d.Reports++;
+        d.RateCount++;
+        if (now - d.RateStart >= 1000)
+        {
+            d.Hz = d.RateCount * 1000.0 / (now - d.RateStart);
+            d.RateStart = now;
+            d.RateCount = 0;
+        }
+    }
+
+    static void SetAxis(JoyAxis a, int val, long now)
+    {
+        a.Value = val;
+        if (!a.HasValue)
+        {
+            a.HasValue = true;
+            a.SeenMin = val; a.SeenMax = val;
+            a.WinMin = val; a.WinMax = val; a.WinStart = now;
+            return;
+        }
+        if (val < a.SeenMin) a.SeenMin = val;
+        if (val > a.SeenMax) a.SeenMax = val;
+        if (now - a.WinStart > 600)
+        {
+            a.Noise = a.WinMax - a.WinMin;
+            a.WinMin = val; a.WinMax = val; a.WinStart = now;
+        }
+        else
+        {
+            if (val < a.WinMin) a.WinMin = val;
+            if (val > a.WinMax) a.WinMax = val;
+        }
+    }
+
+    static void SetButtons(JoyDevice d, bool[] state)
+    {
+        for (int b = 0; b < state.Length; b++)
+        {
+            if (state[b] == d.Buttons[b]) continue;
+            d.Buttons[b] = state[b];
+            if (state[b]) d.Tested[b] = true;
+            AddEvent(d, "Button " + d.ButtonNames[b] + (state[b] ? " pressed" : " released"));
+        }
+    }
+
+    static void SetHat(JoyDevice d, int index, int angle)
+    {
+        if (d.HatAngles[index] == angle) return;
+        d.HatAngles[index] = angle;
+        AddEvent(d, "Hat " + (index + 1) + (angle < 0 ? " centered" : " " + angle + " deg"));
+    }
+
+    static void ParseReport(JoyDevice d, byte[] report)
+    {
+        long now = clock.ElapsedMilliseconds;
+        CountReport(d, now);
+        int rid = d.UsesReportIds ? report[0] : 0;
+        uint rlen = (uint)report.Length;
+
+        if (d.Buttons.Length > 0 && Array.IndexOf(d.ButtonReport, rid) >= 0)
+        {
+            uint n = (uint)d.Buttons.Length + 16;
+            ushort[] list = new ushort[n];
+            if (HidP_GetUsages(0, 9, 0, list, ref n, d.Preparsed, report, rlen) == HIDP_STATUS_SUCCESS)
+            {
+                bool[] state = new bool[d.Buttons.Length];
+                for (int b = 0; b < state.Length; b++) { if (d.ButtonReport[b] != rid) state[b] = d.Buttons[b]; }
+                for (int k = 0; k < n; k++)
+                {
+                    int idx;
+                    if (d.UsageToIndex.TryGetValue(list[k], out idx)) state[idx] = true;
+                }
+                SetButtons(d, state);
+            }
+        }
+        foreach (JoyAxis a in d.Axes)
+        {
+            int v;
+            if (ReadValue(d, a, report, rid, out v)) SetAxis(a, v, now);
+        }
+        for (int i = 0; i < d.Hats.Count; i++)
+        {
+            JoyAxis a = d.Hats[i];
+            int v;
+            if (!ReadValue(d, a, report, rid, out v)) continue;
+            a.Value = v; a.HasValue = true;
+            int angle = (v < a.Min || v > a.Max) ? -1 : (int)((v - a.Min) * 360L / (a.Max - a.Min + 1));
+            SetHat(d, i, angle);
+        }
+    }
+
+    static bool ReadValue(JoyDevice d, JoyAxis a, byte[] report, int rid, out int value)
+    {
+        value = 0;
+        if (d.UsesReportIds && a.ReportId != rid) return false;
+        uint raw;
+        if (HidP_GetUsageValue(0, a.UsagePage, a.LinkCollection, a.Usage, out raw, d.Preparsed, report, (uint)report.Length) != HIDP_STATUS_SUCCESS) return false;
+        long v = raw;
+        if (a.Min < 0 && a.BitSize > 0 && a.BitSize < 32)
+        {
+            long sign = 1L << (a.BitSize - 1);
+            if ((v & sign) != 0) v -= (1L << a.BitSize);
+        }
+        value = (int)v;
+        return true;
+    }
+
+    // ----- XInput (Xbox-compatible controllers): polled by the view -----
+    static readonly ushort[] XMasks = new ushort[] { 0x1000, 0x2000, 0x4000, 0x8000, 0x0100, 0x0200, 0x0020, 0x0010, 0x0040, 0x0080 };
+    static readonly string[] XNames = new string[] { "A", "B", "X", "Y", "LB", "RB", "Back", "Start", "LS", "RS" };
+
+    static JoyDevice NewXDevice(int index)
+    {
+        JoyDevice d = new JoyDevice();
+        d.IsXInput = true; d.XIndex = index;
+        d.Key = "XI:" + index;
+        d.Name = "Xbox controller " + (index + 1) + " (XInput)";
+        string[] names = new string[] { "Left X", "Left Y", "Right X", "Right Y", "Left trigger", "Right trigger" };
+        for (int i = 0; i < names.Length; i++)
+        {
+            JoyAxis a = new JoyAxis();
+            a.Name = names[i];
+            if (i < 4) { a.Min = -32768; a.Max = 32767; } else { a.Min = 0; a.Max = 255; }
+            d.Axes.Add(a);
+        }
+        JoyAxis hat = new JoyAxis(); hat.Name = "D-pad"; hat.Min = 0; hat.Max = 7;
+        d.Hats.Add(hat);
+        d.HatAngles = new int[] { -1 };
+        d.Buttons = new bool[XNames.Length];
+        d.Tested = new bool[XNames.Length];
+        d.ButtonNames = (string[])XNames.Clone();
+        d.RateStart = clock.ElapsedMilliseconds;
+        return d;
+    }
+
+    public static void PollXInput()
+    {
+        if (!xinputOk) return;
+        long now = clock.ElapsedMilliseconds;
+        for (int i = 0; i < 4; i++)
+        {
+            XState s = new XState();
+            int r;
+            try { r = XInputGetState(i, out s); }
+            catch { xinputOk = false; return; }
+            if (r != 0)
+            {
+                if (xdevs[i] != null) { AddEvent(xdevs[i], "disconnected"); xdevs[i].Connected = false; xdevs[i] = null; Version++; }
+                continue;
+            }
+            JoyDevice d = xdevs[i];
+            if (d == null) { d = NewXDevice(i); xdevs[i] = d; Version++; AddEvent(d, "connected"); }
+            if (s.Packet != d.XPacket) { d.XPacket = s.Packet; CountReport(d, now); }
+            else if (now - d.RateStart >= 1000) { d.Hz = d.RateCount * 1000.0 / (now - d.RateStart); d.RateStart = now; d.RateCount = 0; }
+            SetAxis(d.Axes[0], s.LX, now); SetAxis(d.Axes[1], s.LY, now);
+            SetAxis(d.Axes[2], s.RX, now); SetAxis(d.Axes[3], s.RY, now);
+            SetAxis(d.Axes[4], s.LT, now); SetAxis(d.Axes[5], s.RT, now);
+            bool[] state = new bool[XMasks.Length];
+            for (int b = 0; b < XMasks.Length; b++) state[b] = (s.Buttons & XMasks[b]) != 0;
+            SetButtons(d, state);
+            bool up = (s.Buttons & 1) != 0, down = (s.Buttons & 2) != 0, left = (s.Buttons & 4) != 0, right = (s.Buttons & 8) != 0;
+            int angle = -1;
+            if (up && right) angle = 45; else if (right && down) angle = 135; else if (down && left) angle = 225; else if (left && up) angle = 315;
+            else if (up) angle = 0; else if (right) angle = 90; else if (down) angle = 180; else if (left) angle = 270;
+            SetHat(d, 0, angle);
+        }
+    }
+
+    public static bool Rumble(int index, int left, int right, int milliseconds)
+    {
+        if (!xinputOk) return false;
+        try
+        {
+            XVibration v = new XVibration();
+            v.Left = (ushort)Math.Max(0, Math.Min(65535, left)); v.Right = (ushort)Math.Max(0, Math.Min(65535, right));
+            if (XInputSetState(index, ref v) != 0) return false;
+            System.Threading.Timer t = null;
+            t = new System.Threading.Timer(delegate(object o)
+            {
+                XVibration z = new XVibration();
+                try { XInputSetState(index, ref z); } catch { }
+                lock (rumbleTimers) { rumbleTimers.Remove(t); }
+                t.Dispose();
+            }, null, milliseconds, System.Threading.Timeout.Infinite);
+            lock (rumbleTimers) { rumbleTimers.Add(t); }
+            return true;
+        }
+        catch { return false; }
+    }
+
+    // ----- Access for the window -----
+    static void AddEvent(JoyDevice d, string text)
+    {
+        lock (events)
+        {
+            events.Add(DateTime.Now.ToString("HH:mm:ss.fff") + "   " + d.Name + ":  " + text);
+            if (events.Count > 500) events.RemoveRange(0, events.Count - 500);
+        }
+    }
+
+    public static string[] DrainEvents()
+    {
+        lock (events) { string[] a = events.ToArray(); events.Clear(); return a; }
+    }
+
+    public static JoyDevice[] GetDevices()
+    {
+        List<JoyDevice> list = new List<JoyDevice>(devices.Values);
+        list.Sort(delegate(JoyDevice a, JoyDevice b) { return string.Compare(a.Name, b.Name, StringComparison.OrdinalIgnoreCase); });
+        for (int i = 0; i < 4; i++) { if (xdevs[i] != null) list.Add(xdevs[i]); }
+        return list.ToArray();
+    }
+
+    public static JoyDevice GetDevice(string key)
+    {
+        if (string.IsNullOrEmpty(key)) return null;
+        foreach (JoyDevice d in devices.Values) { if (d.Key == key) return d; }
+        for (int i = 0; i < 4; i++) { if (xdevs[i] != null && xdevs[i].Key == key) return xdevs[i]; }
+        return null;
+    }
+
+    public static void ResetStats(string key)
+    {
+        JoyDevice d = GetDevice(key);
+        if (d == null) return;
+        foreach (JoyAxis a in d.Axes) { a.SeenMin = a.Value; a.SeenMax = a.Value; a.Noise = 0; }
+        for (int i = 0; i < d.Tested.Length; i++) d.Tested[i] = d.Buttons[i];
+    }
+}
+
+// Live view of one controller: stick plots, axis bars, hats and a button grid
+public class JoystickView : Control
+{
+    public string DeviceKey;
+    public string EmptyText = "Pick a controller above. If yours isn't listed, move a stick or press a button.";
+    readonly Timer timer = new Timer();
+    readonly List<PointF> trail1 = new List<PointF>();
+    readonly List<PointF> trail2 = new List<PointF>();
+    string lastKey;
+    static readonly Color Accent = Color.FromArgb(0, 120, 215);
+    static readonly Color TestedFill = Color.FromArgb(205, 238, 214);
+    static readonly Color IdleFill = Color.FromArgb(236, 238, 241);
+    static readonly Color Ink = Color.FromArgb(30, 34, 42);
+    static readonly Color Muted = Color.FromArgb(115, 122, 135);
+
+    public JoystickView()
+    {
+        SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.UserPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
+        BackColor = Color.White;
+        timer.Interval = 33;
+        timer.Tick += delegate(object s, EventArgs e) { JoyMonitor.PollXInput(); Invalidate(); };
+    }
+
+    public void StartView() { timer.Start(); }
+    public void StopView() { timer.Stop(); }
+
+    protected override void Dispose(bool disposing)
+    {
+        if (disposing) timer.Dispose();
+        base.Dispose(disposing);
+    }
+
+    static JoyAxis Find(JoyDevice d, string a, string b)
+    {
+        foreach (JoyAxis x in d.Axes) { if (x.Name == a || (b != null && x.Name == b)) return x; }
+        return null;
+    }
+
+    static double Norm(JoyAxis a)
+    {
+        if (a.Max <= a.Min) return 0.5;
+        double n = (double)(a.Value - a.Min) / (a.Max - a.Min);
+        return Math.Max(0, Math.Min(1, n));
+    }
+
+    void DrawPlot(Graphics g, Rectangle r, JoyAxis ax, JoyAxis ay, List<PointF> trail, bool invertY, Font small)
+    {
+        using (SolidBrush mutedBrush = new SolidBrush(Muted))
+        using (Pen grid = new Pen(Color.FromArgb(225, 228, 233)))
+        using (Pen border = new Pen(Color.FromArgb(190, 196, 204)))
+        {
+            g.DrawString(ax.Name + " / " + ay.Name, small, mutedBrush, r.X, r.Y - 16);
+            g.FillRectangle(Brushes.White, r);
+            g.DrawLine(grid, r.X + r.Width / 2, r.Y, r.X + r.Width / 2, r.Bottom);
+            g.DrawLine(grid, r.X, r.Y + r.Height / 2, r.Right, r.Y + r.Height / 2);
+            g.DrawEllipse(grid, r);
+            g.DrawRectangle(border, r);
+            if (!ax.HasValue && !ay.HasValue) return;
+            double nx = Norm(ax), ny = Norm(ay);
+            if (invertY) ny = 1 - ny;
+            PointF p = new PointF((float)(r.X + nx * r.Width), (float)(r.Y + ny * r.Height));
+            if (trail.Count == 0 || Math.Abs(trail[trail.Count - 1].X - p.X) + Math.Abs(trail[trail.Count - 1].Y - p.Y) > 0.5f) trail.Add(p);
+            while (trail.Count > 50) trail.RemoveAt(0);
+            for (int i = 1; i < trail.Count; i++)
+            {
+                int alpha = 30 + 160 * i / trail.Count;
+                using (Pen tp = new Pen(Color.FromArgb(alpha, Accent), 2f)) g.DrawLine(tp, trail[i - 1], trail[i]);
+            }
+            using (SolidBrush dot = new SolidBrush(Color.FromArgb(196, 48, 58))) g.FillEllipse(dot, p.X - 5, p.Y - 5, 10, 10);
+        }
+    }
+
+    void DrawHat(Graphics g, Rectangle r, int angle, string label, Font small)
+    {
+        using (SolidBrush mutedBrush = new SolidBrush(Muted))
+        using (Pen ring = new Pen(Color.FromArgb(190, 196, 204), 2f))
+        {
+            g.DrawString(label, small, mutedBrush, r.X, r.Y - 16);
+            g.FillEllipse(Brushes.White, r);
+            g.DrawEllipse(ring, r);
+            float cx = r.X + r.Width / 2f, cy = r.Y + r.Height / 2f;
+            if (angle >= 0)
+            {
+                double rad = angle * Math.PI / 180.0;
+                float ex = cx + (float)(Math.Sin(rad) * (r.Width / 2f - 6)), ey = cy - (float)(Math.Cos(rad) * (r.Height / 2f - 6));
+                using (Pen arrow = new Pen(Accent, 4f)) { arrow.EndCap = LineCap.Round; arrow.StartCap = LineCap.Round; g.DrawLine(arrow, cx, cy, ex, ey); }
+                g.DrawString(angle + " deg", small, mutedBrush, r.X, r.Bottom + 2);
+            }
+            else
+            {
+                g.FillEllipse(mutedBrush, cx - 3, cy - 3, 6, 6);
+                g.DrawString("centered", small, mutedBrush, r.X, r.Bottom + 2);
+            }
+        }
+    }
+
+    protected override void OnPaint(PaintEventArgs e)
+    {
+        Graphics g = e.Graphics;
+        g.SmoothingMode = SmoothingMode.AntiAlias;
+        g.Clear(BackColor);
+        if (DeviceKey != lastKey) { lastKey = DeviceKey; trail1.Clear(); trail2.Clear(); }
+        JoyDevice d = JoyMonitor.GetDevice(DeviceKey);
+        using (Font small = new Font(Font.FontFamily, 8f))
+        using (Font bold = new Font(Font.FontFamily, 10.5f, FontStyle.Bold))
+        using (SolidBrush ink = new SolidBrush(Ink))
+        using (SolidBrush muted = new SolidBrush(Muted))
+        {
+            int pad = 14;
+            if (d == null)
+            {
+                g.DrawString(EmptyText, Font, muted, pad, pad);
+                if (Height != 80) Height = 80;
+                return;
+            }
+            int y = pad;
+            g.DrawString(d.Name + (d.Connected ? "" : "   (disconnected)"), bold, ink, pad, y);
+            y += 24;
+            string info = (d.IsXInput ? "XInput slot " + (d.XIndex + 1) : "VID " + d.Vid.ToString("X4") + "   PID " + d.Pid.ToString("X4"))
+                + "     |     " + Math.Round(d.Hz) + " reports/s"
+                + "     |     " + d.Axes.Count + " axes, " + d.Buttons.Length + " buttons, " + d.Hats.Count + " hat(s)";
+            g.DrawString(info, small, muted, pad, y);
+            y += 30;
+            int top = y;
+
+            // Left column: stick plots and hats
+            int plot = 150, leftW = 0, ly = top;
+            JoyAxis ax1 = Find(d, "X", "Left X"), ay1 = Find(d, "Y", "Left Y");
+            JoyAxis ax2 = Find(d, "Rx", "Right X"), ay2 = Find(d, "Ry", "Right Y");
+            if (ax2 == null || ay2 == null) { ax2 = Find(d, "Z", null); ay2 = Find(d, "Rz", null); }
+            if (ax1 != null && ay1 != null) { DrawPlot(g, new Rectangle(pad, ly + 16, plot, plot), ax1, ay1, trail1, d.IsXInput, small); ly += plot + 34; leftW = plot; }
+            if (ax2 != null && ay2 != null) { DrawPlot(g, new Rectangle(pad, ly + 16, plot, plot), ax2, ay2, trail2, d.IsXInput, small); ly += plot + 34; leftW = plot; }
+            for (int h = 0; h < d.HatAngles.Length; h++)
+            {
+                Rectangle hr = new Rectangle(pad + (h % 2) * 80, ly + 16 + (h / 2) * 104, 64, 64);
+                DrawHat(g, hr, d.HatAngles[h], d.IsXInput ? "D-pad" : "Hat " + (h + 1), small);
+            }
+            if (d.HatAngles.Length > 0) { ly += ((d.HatAngles.Length + 1) / 2) * 104 + 8; leftW = Math.Max(leftW, d.HatAngles.Length > 1 ? 144 : 64); }
+            int x0 = leftW > 0 ? pad + leftW + 30 : pad;
+
+            // Axis bars
+            int ry = top;
+            int labelW = 92, textW = 300;
+            int barW = Math.Max(120, Width - x0 - labelW - textW - pad);
+            g.DrawString("Axes  (light blue = range reached, jitter = movement in the last 0.6 s; hands off should be near 0)", small, muted, x0, ry);
+            ry += 20;
+            using (SolidBrush track = new SolidBrush(IdleFill))
+            using (SolidBrush range = new SolidBrush(Color.FromArgb(200, 222, 248)))
+            using (SolidBrush fill = new SolidBrush(Accent))
+            using (Pen center = new Pen(Color.FromArgb(160, 166, 176)))
+            {
+                foreach (JoyAxis a in d.Axes)
+                {
+                    g.DrawString(a.Name, Font, ink, x0, ry + 2);
+                    Rectangle bar = new Rectangle(x0 + labelW, ry + 4, barW, 14);
+                    g.FillRectangle(track, bar);
+                    if (a.HasValue && a.Max > a.Min)
+                    {
+                        double span = a.Max - a.Min;
+                        int rx1 = bar.X + (int)(bar.Width * (a.SeenMin - a.Min) / span);
+                        int rx2 = bar.X + (int)(bar.Width * (a.SeenMax - a.Min) / span);
+                        g.FillRectangle(range, rx1, bar.Y, Math.Max(1, rx2 - rx1), bar.Height);
+                        int vx = bar.X + (int)(bar.Width * Norm(a));
+                        g.FillRectangle(fill, bar.X, bar.Y + 4, Math.Max(1, vx - bar.X), bar.Height - 8);
+                        g.FillRectangle(fill, vx - 2, bar.Y - 2, 4, bar.Height + 4);
+                        int pct = (int)Math.Round(Norm(a) * 100);
+                        g.DrawString(a.Value + "   (" + pct + "%)     seen " + a.SeenMin + " .. " + a.SeenMax + "     jitter " + a.Noise, small, muted, bar.Right + 10, ry + 4);
+                    }
+                    else
+                    {
+                        g.DrawString("waiting for input...", small, muted, bar.Right + 10, ry + 4);
+                    }
+                    g.DrawLine(center, bar.X + bar.Width / 2, bar.Y - 2, bar.X + bar.Width / 2, bar.Bottom + 2);
+                    ry += 28;
+                }
+            }
+            if (d.Axes.Count == 0) { g.DrawString("This controller reports no axes.", small, muted, x0, ry); ry += 20; }
+            ry += 12;
+
+            // Button grid
+            if (d.Buttons.Length > 0)
+            {
+                g.DrawString("Buttons  (blue = held now, green = pressed at least once since you opened this or clicked Reset)", small, muted, x0, ry);
+                ry += 20;
+                int cell = 36;
+                int cols = Math.Max(1, (Width - x0 - pad) / cell);
+                StringFormat sf = new StringFormat();
+                sf.Alignment = StringAlignment.Center; sf.LineAlignment = StringAlignment.Center;
+                using (SolidBrush on = new SolidBrush(Accent))
+                using (SolidBrush tested = new SolidBrush(TestedFill))
+                using (SolidBrush idle = new SolidBrush(IdleFill))
+                using (Pen edge = new Pen(Color.FromArgb(200, 205, 212)))
+                {
+                    for (int i = 0; i < d.Buttons.Length; i++)
+                    {
+                        Rectangle r = new Rectangle(x0 + (i % cols) * cell, ry + (i / cols) * cell, cell - 5, cell - 5);
+                        g.FillRectangle(d.Buttons[i] ? on : (d.Tested[i] ? tested : idle), r);
+                        g.DrawRectangle(edge, r);
+                        g.DrawString(d.ButtonNames[i], small, d.Buttons[i] ? Brushes.White : ink, r, sf);
+                    }
+                }
+                sf.Dispose();
+                int tested2 = 0;
+                foreach (bool t in d.Tested) { if (t) tested2++; }
+                ry += ((d.Buttons.Length + cols - 1) / cols) * cell + 4;
+                g.DrawString(tested2 + " of " + d.Buttons.Length + " buttons tested", small, muted, x0, ry);
+                ry += 20;
+            }
+            int need = Math.Max(ly, ry) + pad;
+            if (Math.Abs(Height - need) > 2) Height = need;
+        }
+    }
+}
+'@
+
+$script:JoyAvailable = $false
+$script:JoyError = ''
+try {
+    Add-Type -ReferencedAssemblies System.Windows.Forms, System.Drawing -Language CSharp -IgnoreWarnings -TypeDefinition $script:JoySource -ErrorAction Stop
+    $script:JoyAvailable = $true
+} catch {
+    $script:JoyError = ($_.Exception.Message -split "`n" | Select-Object -First 6) -join ' '
+}
+
 # ---------- Paths & Logging ----------
 $baseDir = if ($script:SourceScriptPath) { Split-Path -Parent $script:SourceScriptPath } else { $script:AppDir }
 $script:BaseIconPng = Join-Path $baseDir 'sc.png'
@@ -1194,7 +2057,7 @@ function Restart-App([string]$ScriptPath) {
     $script:Exiting = $true
     try { $script:Timer.Stop() } catch { }
     try { $script:BgTimer.Stop() } catch { }
-    try { if ($script:UI) { $script:UI.LogTimer.Stop(); $script:UI.Form.Close() } } catch { }
+    try { if ($script:UI) { Stop-JoyTest; $script:UI.LogTimer.Stop(); $script:UI.Form.Close() } } catch { }
     try { if ($script:UpdateTimer) { $script:UpdateTimer.Stop() } } catch { }
     try { if ($script:MicStateTimer) { $script:MicStateTimer.Stop() } } catch { }
     Save-Config
@@ -3630,7 +4493,7 @@ function Rebuild-ContextMenu {
         $script:Exiting = $true
         $script:Timer.Stop()
         try { $script:BgTimer.Stop() } catch { }
-        try { if ($script:UI) { $script:UI.LogTimer.Stop(); $script:UI.Form.Close() } } catch { }
+        try { if ($script:UI) { Stop-JoyTest; $script:UI.LogTimer.Stop(); $script:UI.Form.Close() } } catch { }
         Save-Config
         try { $script:MicStateTimer.Stop() } catch { }
         try { if ($script:UpdateTimer) { $script:UpdateTimer.Stop() } } catch { }
@@ -4360,6 +5223,115 @@ function New-PathGroup([string]$Title, [string]$Hint, [string]$Which) {
     return @{ Group = $gb; List = $lb; Flow = $flow }
 }
 
+# ---------- Controller Test tab ----------
+function Get-JoyLabel($Dev) {
+    $name = [string]$Dev.Name
+    $extra = ''
+    if (-not $Dev.IsXInput) {
+        if ($Dev.InstanceId) {
+            $cached = @($script:DeviceCache) | Where-Object { $_ -and ([string]$_.InstanceId) -ieq [string]$Dev.InstanceId } | Select-Object -First 1
+            if ($cached -and $cached.ActualProductName) { $name = [string]$cached.ActualProductName }
+            $users = Get-DeviceUsers ([string]$Dev.InstanceId)
+            if ($users) { $extra = "   - used by: $users" }
+        }
+        $name += '   [{0:X4}:{1:X4}]' -f [int]$Dev.Vid, [int]$Dev.Pid
+    }
+    return "$name$extra"
+}
+
+function Set-JoySelection {
+    $ui = $script:UI
+    $i = $ui.JoyCombo.SelectedIndex
+    $key = if ($i -ge 0 -and $i -lt $ui.JoyComboKeys.Count) { [string]$ui.JoyComboKeys[$i] } else { '' }
+    $ui.JoyView.DeviceKey = $key
+    $dev = [JoyMonitor]::GetDevice($key)
+    $ui.BtnJoyRumble.Enabled = [bool]($dev -and $dev.IsXInput)
+    $ui.BtnJoyReset.Enabled = [bool]$dev
+    $ui.JoyView.Invalidate()
+}
+
+function Fill-JoyCombo {
+    if (-not $script:JoyAvailable) { return }
+    $ui = $script:UI
+    $devs = @([JoyMonitor]::GetDevices())
+    $current = $ui.JoyView.DeviceKey
+    if ($ui.JoyWantInstance) {
+        $match = $devs | Where-Object { $_.InstanceId -and ([string]$_.InstanceId) -ieq [string]$ui.JoyWantInstance } | Select-Object -First 1
+        if ($match) { $current = $match.Key }
+        $ui.JoyWantInstance = $null
+    }
+    $ui.JoySuppress = $true
+    try {
+        $ui.JoyCombo.Items.Clear()
+        $ui.JoyComboKeys = [System.Collections.ArrayList]::new()
+        $seen = @{}
+        foreach ($d in $devs) {
+            $label = Get-JoyLabel $d
+            if ($seen.ContainsKey($label)) { $seen[$label]++; $label = "$label   #$($seen[$label])" } else { $seen[$label] = 1 }
+            [void]$ui.JoyCombo.Items.Add($label)
+            [void]$ui.JoyComboKeys.Add([string]$d.Key)
+        }
+        if ($devs.Count -eq 0) {
+            [void]$ui.JoyCombo.Items.Add('(No controllers found yet - move a stick or press a button)')
+            [void]$ui.JoyComboKeys.Add('')
+        }
+        $idx = $ui.JoyComboKeys.IndexOf([string]$current)
+        $ui.JoyCombo.SelectedIndex = if ($idx -ge 0) { $idx } else { 0 }
+    } finally { $ui.JoySuppress = $false }
+    $ui.JoyVersion = [JoyMonitor]::Version
+    Set-JoySelection
+}
+
+function Start-JoyTest {
+    $ui = $script:UI
+    if (-not $script:JoyAvailable -or $ui.JoyRunning) { return }
+    if (-not [JoyMonitor]::Start()) {
+        $ui.StatusText.Text = "Controller test couldn't start: $([JoyMonitor]::LastError)"
+        Write-Log "Controller test couldn't start: $([JoyMonitor]::LastError)"
+        return
+    }
+    if ([JoyMonitor]::LastError) { Write-Log "Controller test: $([JoyMonitor]::LastError)" }
+    $ui.JoyRunning = $true
+    [void][PushToTalk]::DrainKeyEvents()
+    [PushToTalk]::KeyEventsEnabled = $ui.JoyKeys.Checked
+    $ui.JoyView.StartView()
+    $ui.JoyTimer.Start()
+    Fill-JoyCombo
+    Write-Log 'Controller test started.' 'Debug'
+}
+
+function Stop-JoyTest {
+    $ui = $script:UI
+    if (-not $script:JoyAvailable -or -not $ui -or -not $ui.JoyRunning) { return }
+    $ui.JoyRunning = $false
+    try { $ui.JoyView.StopView(); $ui.JoyTimer.Stop() } catch { }
+    [PushToTalk]::KeyEventsEnabled = $false
+    [JoyMonitor]::Stop()
+    Write-Log 'Controller test stopped.' 'Debug'
+}
+
+function Update-JoyEvents {
+    $ui = $script:UI
+    if (-not $ui.JoyRunning) { return }
+    if ([JoyMonitor]::Version -ne $ui.JoyVersion) { Fill-JoyCombo }
+    $lines = [System.Collections.Generic.List[string]]::new()
+    foreach ($l in [JoyMonitor]::DrainEvents()) { $lines.Add([string]$l) }
+    $keys = [PushToTalk]::DrainKeyEvents()
+    if ($ui.JoyKeys.Checked) {
+        $stamp = Get-Date -Format 'HH:mm:ss.fff'
+        foreach ($c in $keys) {
+            $vk = [Math]::Abs([int]$c)
+            $lines.Add("$stamp   Keyboard/mouse:  $(Get-PttKeyName $vk) $(if ($c -gt 0) { 'pressed' } else { 'released' })")
+        }
+    }
+    if ($lines.Count -eq 0) { return }
+    $lb = $ui.JoyEvents
+    $lb.BeginUpdate()
+    foreach ($l in $lines) { $lb.Items.Insert(0, $l) }
+    while ($lb.Items.Count -gt 400) { $lb.Items.RemoveAt($lb.Items.Count - 1) }
+    $lb.EndUpdate()
+}
+
 # ---------- Window construction ----------
 function Initialize-ManagerWindow {
     $ui = @{}
@@ -4372,6 +5344,8 @@ function Initialize-ManagerWindow {
     $ui.SuppressSelect = $false; $ui.SuppressCheck = $false; $ui.CtlDirty = $false
     $ui.ScanRunning = $false; $ui.ScanWasAll = $false; $ui.EditorProfile = $null
     $ui.PlanCache = $null; $ui.TweaksLoaded = $false
+    $ui.JoyRunning = $false; $ui.JoySuppress = $false; $ui.JoyVersion = -1; $ui.JoyWantInstance = $null
+    $ui.JoyComboKeys = [System.Collections.ArrayList]::new()
     $ui.SuppressTweak = $false; $ui.TweakBusy = $false; $ui.TweakDblClick = $false
 
     $W = 1104; $H = 616   # usable tab-page size at the default window size; anchors handle resizing
@@ -4425,11 +5399,12 @@ function Initialize-ManagerWindow {
     $tabs.Dock = 'Fill'; $tabs.Padding = UiPt 14 6
     $pgProf = New-Object System.Windows.Forms.TabPage('Profiles');        $pgProf.Name = 'Profiles'
     $pgDev  = New-Object System.Windows.Forms.TabPage('Devices');         $pgDev.Name = 'Devices'
+    $pgTest = New-Object System.Windows.Forms.TabPage('Controller Test'); $pgTest.Name = 'Test'
     $pgAud  = New-Object System.Windows.Forms.TabPage('Audio');           $pgAud.Name = 'Audio'
     $pgMic  = New-Object System.Windows.Forms.TabPage('Mic Hotkeys');     $pgMic.Name = 'Mic'
     $pgTw   = New-Object System.Windows.Forms.TabPage('Tweaks');          $pgTw.Name = 'Tweaks'
     $pgLog  = New-Object System.Windows.Forms.TabPage('Log');             $pgLog.Name = 'Log'
-    foreach ($pg in @($pgProf, $pgDev, $pgAud, $pgMic, $pgTw, $pgLog)) { $pg.UseVisualStyleBackColor = $true; [void]$tabs.TabPages.Add($pg) }
+    foreach ($pg in @($pgProf, $pgDev, $pgTest, $pgAud, $pgMic, $pgTw, $pgLog)) { $pg.UseVisualStyleBackColor = $true; [void]$tabs.TabPages.Add($pg) }
 
     $f.Controls.Add($tabs); $f.Controls.Add($strip); $f.Controls.Add($hdr)
     $tabs.BringToFront()
@@ -4439,6 +5414,7 @@ function Initialize-ManagerWindow {
     # and the panel is docked into its page afterwards (Attach-UiCanvas at the end).
     $cProf = New-UiCanvas $W $H; $cDev = New-UiCanvas $W $H; $cAud = New-UiCanvas $W $H
     $cMic = New-UiCanvas $W $H;  $cTw = New-UiCanvas $W $H;  $cLog = New-UiCanvas $W $H
+    $cTest = New-UiCanvas $W $H
 
     # ================= Profiles tab =================
     $l1 = New-UiLabel 'PROFILES' 12 12 262 18
@@ -4568,12 +5544,48 @@ function Initialize-ManagerWindow {
     $ui.BtnDevCopy = New-UiButton 'Copy instance ID' 478 12 124 30
     $ui.BtnDevJoy = New-UiButton 'Game Controllers...' 608 12 136 30
     $ui.BtnDevMgr = New-UiButton 'Device Manager' 750 12 120 30
-    $ui.DevCount = New-UiLabel 'Not scanned yet' ($W - 220) 18 208 20 'Top,Right'
+    $ui.BtnDevTest = New-UiButton 'Test input' 876 12 100 30
+    $ui.DevCount = New-UiLabel 'Not scanned yet' ($W - 116) 18 104 20 'Top,Right'
     $ui.DevCount.TextAlign = 'MiddleRight'; $ui.DevCount.ForeColor = $script:Theme.Muted
     $ui.DevList = New-UiListView 12 50 ($W - 24) ($H - 86) @('Device', 260, 'Status', 90, 'VID / PID', 110, 'Type', 120, 'Used by profiles', 180, 'Instance ID', 340)
     $ui.DevList.MultiSelect = $true
-    $cDev.Controls.AddRange(@($ui.BtnDevRefresh, $ui.DevAllHid, $ui.BtnDevEnable, $ui.BtnDevDisable, $ui.BtnDevCopy, $ui.BtnDevJoy, $ui.BtnDevMgr, $ui.DevCount, $ui.DevList))
+    $cDev.Controls.AddRange(@($ui.BtnDevRefresh, $ui.DevAllHid, $ui.BtnDevEnable, $ui.BtnDevDisable, $ui.BtnDevCopy, $ui.BtnDevJoy, $ui.BtnDevMgr, $ui.BtnDevTest, $ui.DevCount, $ui.DevList))
     $ui.DevScan = New-UiScanIndicator $cDev 12 ($H - 28)
+
+    # ================= Controller Test tab =================
+    $ui.JoyCombo = New-Object System.Windows.Forms.ComboBox
+    $ui.JoyCombo.DropDownStyle = 'DropDownList'; $ui.JoyCombo.Location = UiPt 12 13; $ui.JoyCombo.Size = UiSz 460 24
+    $ui.BtnJoyRefresh = New-UiButton 'Refresh list' 480 10 96 30
+    $ui.BtnJoyReset = New-UiButton 'Reset min/max' 582 10 116 30
+    $ui.BtnJoyRumble = New-UiButton 'Rumble test' 704 10 106 30
+    $ui.JoyKeys = New-Object System.Windows.Forms.CheckBox
+    $ui.JoyKeys.Text = 'Also list keyboard and mouse keys'; $ui.JoyKeys.Location = UiPt 822 15; $ui.JoyKeys.Size = UiSz 270 22
+    $jh = New-UiLabel "Reads controllers directly, so it keeps working while a game has focus. Controllers disabled by the active profile won't appear. Xbox-style controllers also get a rumble test." 12 44 ($W - 24) 20 'Top,Left,Right'
+    $jh.ForeColor = $script:Theme.Muted
+    $evW = 340
+    $ui.JoyPanel = New-Object System.Windows.Forms.Panel
+    $ui.JoyPanel.Location = UiPt 12 68; $ui.JoyPanel.Size = UiSz ($W - 36 - $evW) ($H - 80); $ui.JoyPanel.Anchor = 'Top,Bottom,Left,Right'
+    $ui.JoyPanel.AutoScroll = $true; $ui.JoyPanel.BorderStyle = 'FixedSingle'; $ui.JoyPanel.BackColor = [System.Drawing.Color]::White
+    $lje = New-UiLabel 'Input events (newest first)' ($W - 12 - $evW) 68 $evW 20 'Top,Right'
+    $lje.Font = $ui.FontBold
+    $ui.JoyEvents = New-Object System.Windows.Forms.ListBox
+    $ui.JoyEvents.Location = UiPt ($W - 12 - $evW) 90; $ui.JoyEvents.Size = UiSz $evW ($H - 136); $ui.JoyEvents.Anchor = 'Top,Bottom,Right'
+    $ui.JoyEvents.IntegralHeight = $false; $ui.JoyEvents.HorizontalScrollbar = $true; $ui.JoyEvents.Font = $ui.FontSmall
+    $ui.BtnJoyClear = New-UiButton 'Clear' ($W - 12 - $evW) ($H - 40) 90 30 'Bottom,Right'
+    $ui.BtnJoyCopy = New-UiButton 'Copy events' ($W - 12 - $evW + 96) ($H - 40) 110 30 'Bottom,Right'
+    $cTest.Controls.AddRange(@($ui.JoyCombo, $ui.BtnJoyRefresh, $ui.BtnJoyReset, $ui.BtnJoyRumble, $ui.JoyKeys, $jh, $ui.JoyPanel, $lje, $ui.JoyEvents, $ui.BtnJoyClear, $ui.BtnJoyCopy))
+    if ($script:JoyAvailable) {
+        $ui.JoyView = New-Object JoystickView
+        $ui.JoyView.Dock = 'Top'; $ui.JoyView.Height = 400; $ui.JoyView.Font = $ui.Font
+        $ui.JoyPanel.Controls.Add($ui.JoyView)
+    } else {
+        $jerr = New-UiLabel "The controller test couldn't be loaded on this PC:`n$($script:JoyError)" 12 12 700 120
+        $jerr.ForeColor = $script:Theme.Bad
+        $ui.JoyPanel.Controls.Add($jerr)
+        foreach ($jc in @($ui.JoyCombo, $ui.BtnJoyRefresh, $ui.BtnJoyReset, $ui.BtnJoyRumble, $ui.JoyKeys)) { $jc.Enabled = $false }
+    }
+    $ui.JoyTimer = New-Object System.Windows.Forms.Timer
+    $ui.JoyTimer.Interval = 100
 
     # ================= Audio tab =================
     $gbMain = New-Object System.Windows.Forms.GroupBox
@@ -4641,7 +5653,7 @@ function Initialize-ManagerWindow {
     $ui.LogTimer.Interval = 2000
 
     # Dock every canvas into its page now that all controls are placed
-    foreach ($pair in @(@($pgProf, $cProf), @($pgDev, $cDev), @($pgAud, $cAud), @($pgMic, $cMic), @($pgTw, $cTw), @($pgLog, $cLog), @($pc, $cPc), @($pau, $cPau), @($pp, $cPp))) {
+    foreach ($pair in @(@($pgProf, $cProf), @($pgDev, $cDev), @($pgTest, $cTest), @($pgAud, $cAud), @($pgMic, $cMic), @($pgTw, $cTw), @($pgLog, $cLog), @($pc, $cPc), @($pau, $cPau), @($pp, $cPp))) {
         Attach-UiCanvas $pair[0] $pair[1]
     }
 
@@ -4666,6 +5678,7 @@ function Show-Manager([string]$Tab = '') {
         Refresh-ProfileList
         Update-ManagerHeader
         $script:UI.LogTimer.Start()
+        if ($script:UI.Tabs.SelectedTab.Name -eq 'Test') { Start-JoyTest }
         if ($null -eq $script:DeviceCache -and -not $script:UI.ScanRunning) { Request-DeviceScan $false }
     } catch {
         $msg = $_.Exception.Message
@@ -4838,6 +5851,7 @@ function Register-ManagerEvents {
         if (-not $script:Exiting -and $e.CloseReason -eq [System.Windows.Forms.CloseReason]::UserClosing) {
             Confirm-ControllerChanges
             $e.Cancel = $true
+            Stop-JoyTest
             $script:UI.Form.Hide()
             $script:UI.LogTimer.Stop()
         }
@@ -4853,6 +5867,7 @@ function Register-ManagerEvents {
 
     $ui.Tabs.Add_SelectedIndexChanged({
         $name = $script:UI.Tabs.SelectedTab.Name
+        if ($name -eq 'Test') { Start-JoyTest } else { Stop-JoyTest }
         switch ($name) {
             'Devices' { if ($null -eq $script:DeviceCache) { Request-DeviceScan $script:UI.DevAllHid.Checked } else { Fill-DeviceList } }
             'Audio'   { Fill-MainAudio }
@@ -5108,6 +6123,40 @@ function Register-ManagerEvents {
         }
     })
 
+    # ----- Controller Test tab -----
+    $ui.JoyTimer.Add_Tick({ try { Update-JoyEvents } catch { Write-Log "Controller test update error: $($_.Exception.Message)" 'Debug' } })
+    $ui.JoyCombo.Add_SelectedIndexChanged({ if (-not $script:UI.JoySuppress -and $script:JoyAvailable) { Set-JoySelection } })
+    $ui.BtnJoyRefresh.Add_Click({
+        Stop-JoyTest
+        Start-JoyTest
+    })
+    $ui.BtnJoyReset.Add_Click({ [JoyMonitor]::ResetStats($script:UI.JoyView.DeviceKey); $script:UI.JoyView.Invalidate() })
+    $ui.BtnJoyRumble.Add_Click({
+        $dev = [JoyMonitor]::GetDevice($script:UI.JoyView.DeviceKey)
+        if ($dev -and $dev.IsXInput) {
+            if ([JoyMonitor]::Rumble($dev.XIndex, 50000, 50000, 800)) { $script:UI.StatusText.Text = 'Rumble sent (0.8 s, both motors).' }
+            else { $script:UI.StatusText.Text = "The controller didn't accept the rumble command." }
+        }
+    })
+    $ui.JoyKeys.Add_Click({
+        [void][PushToTalk]::DrainKeyEvents()
+        [PushToTalk]::KeyEventsEnabled = ($script:UI.JoyKeys.Checked -and $script:UI.JoyRunning)
+    })
+    $ui.BtnJoyClear.Add_Click({ $script:UI.JoyEvents.Items.Clear() })
+    $ui.BtnJoyCopy.Add_Click({
+        $all = @($script:UI.JoyEvents.Items | ForEach-Object { [string]$_ })
+        if ($all.Count -gt 0) {
+            [array]::Reverse($all)
+            [System.Windows.Forms.Clipboard]::SetText(($all -join "`r`n"))
+            $script:UI.StatusText.Text = "Copied $($all.Count) event(s)."
+        }
+    })
+    $ui.BtnDevTest.Add_Click({
+        if ($script:UI.DevList.SelectedItems.Count -gt 0) { $script:UI.JoyWantInstance = [string]$script:UI.DevList.SelectedItems[0].Tag }
+        if ($script:UI.Tabs.SelectedTab.Name -eq 'Test') { Fill-JoyCombo }
+        else { $script:UI.Tabs.SelectedTab = $script:UI.Tabs.TabPages['Test'] }
+    })
+
     # ----- Log tab -----
     $ui.BtnLogRefresh.Add_Click({ Refresh-LogView })
     $ui.BtnLogFolder.Add_Click({ try { Start-Process explorer.exe $script:AppDir } catch { } })
@@ -5240,6 +6289,7 @@ $script:Timer.Add_Tick({
 Write-Log "Started v$($script:AppVersion). $($script:Profiles.Count) profile(s). Log level: $($script:AppSettings.LogLevel)."
 Write-Log "Environment: PowerShell $($PSVersionTable.PSVersion), $([Environment]::OSVersion.VersionString), script: $(if ($script:SourceScriptPath) { $script:SourceScriptPath } else { '(in memory)' })" 'Debug'
 Write-Log 'Dynamic Poller Engine Started Successfully.' 'Debug'
+if (-not $script:JoyAvailable) { Write-Log "Controller test unavailable: $($script:JoyError)" }
 Check-Pollers
 $script:StartupDone = $true
 $script:Timer.Start()
