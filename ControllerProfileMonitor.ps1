@@ -36,7 +36,7 @@
 #>
 
 # Bump this before publishing a new release: running copies compare it with the published script to detect updates.
-$script:AppVersion  = '6.3.5'
+$script:AppVersion  = '6.3.6'
 $script:AppName     = 'Controller Profile Monitor'
 # Published copy of this script, used by Check for Updates (and as the install source when run via irm | iex).
 $script:RepoScriptUrl = 'https://raw.githubusercontent.com/ranalli/Hardware-Profile-Switcher/refs/heads/main/ControllerProfileMonitor.ps1'
@@ -4633,6 +4633,176 @@ function Reset-DirectInputCache([string[]]$VidPids) {
 }
 
 # Lists USB / HID devices Windows remembers but that aren't connected, and removes the ones you tick
+# ---------- Unplug & clean up: remove every remembered entry of one controller, then plug it back in ----------
+function Get-DeviceNodesFor([string]$VidPid, [bool]$AnyPid, [bool]$PresentOnly) {
+    $vid = ($VidPid -split '&')[0]
+    $pat = if ($AnyPid) { [regex]::Escape($vid) + '&PID_[0-9A-F]{4}' } else { [regex]::Escape($VidPid) }
+    $all = @(Get-PnpDevice -ErrorAction SilentlyContinue | Where-Object { $_.InstanceId -match "^(USB|HID)\\$pat" })
+    if ($PresentOnly) { return @($all | Where-Object { $_.Present }) }
+    return $all
+}
+
+function Show-UnplugCleanup($Row) {
+    $vp = if ($Row -and $Row.VidPid) { [string]$Row.VidPid } else { '' }
+    if (-not $vp) { [void][System.Windows.Forms.MessageBox]::Show('Select a controller in the list first.', $script:AppName); return }
+    $name = if ($Row.Name) { [string]$Row.Name } else { $vp }
+    $C = @{ VidPid = $vp; Name = $name; Step = 'unplug'; Removed = 0; Failed = @(); Ghosts = @() }
+    $script:Cln = $C
+
+    $f = New-Object System.Windows.Forms.Form
+    $f.Text = "Unplug & clean up - $name"; $f.Size = UiSz 820 600; $f.StartPosition = 'CenterParent'; $f.Font = $script:UI.Font
+    $f.MinimizeBox = $false; $f.ShowInTaskbar = $false
+    $C.Form = $f
+    $C.Info = New-UiLabel '' 12 10 780 70 'Top,Left,Right'
+    $C.State = New-UiLabel '' 12 84 780 24 'Top,Left,Right'
+    $C.State.Font = New-Object System.Drawing.Font($script:UI.Font, [System.Drawing.FontStyle]::Bold)
+    $C.AnyPid = New-Object System.Windows.Forms.CheckBox
+    $C.AnyPid.Text = "Also remove old entries for other models from this maker ($(($vp -split '&')[0]), e.g. an older PID after a firmware or config change). Connected devices are never removed."
+    $C.AnyPid.Location = UiPt 12 112; $C.AnyPid.Size = UiSz 780 36; $C.AnyPid.Anchor = 'Top,Left,Right'; $C.AnyPid.Checked = $true
+    $C.ResetDi = New-Object System.Windows.Forms.CheckBox
+    $C.ResetDi.Text = 'Also clear its joystick IDs and DirectInput cache (backed up first)'
+    $C.ResetDi.Location = UiPt 12 148; $C.ResetDi.Size = UiSz 780 24; $C.ResetDi.Anchor = 'Top,Left,Right'; $C.ResetDi.Checked = $true
+    $C.List = New-Object System.Windows.Forms.CheckedListBox
+    $C.List.Location = UiPt 12 178; $C.List.Size = UiSz 780 320; $C.List.Anchor = 'Top,Bottom,Left,Right'; $C.List.CheckOnClick = $true; $C.List.HorizontalScrollbar = $true
+    $C.Go = New-UiButton 'Clean up' 576 512 110 32 'Bottom,Right' $true
+    $C.Close = New-UiButton 'Close' 692 512 100 32 'Bottom,Right'
+    $C.Close.DialogResult = [System.Windows.Forms.DialogResult]::Cancel
+    $f.CancelButton = $C.Close
+    $f.Controls.AddRange(@($C.Info, $C.State, $C.AnyPid, $C.ResetDi, $C.List, $C.Go, $C.Close))
+
+    $C.Info.Text = "1. Close any game, then UNPLUG $name from USB now.`n2. When it shows as unplugged, check the list and click Clean up. This removes every greyed-out entry Windows remembers for it (HID-compliant game controller, USB Input Device, $name, ...).`n3. Plug it back into the SAME USB port. Windows sets it up from scratch."
+    $C.Go.Enabled = $false
+
+    $C.Refresh = {
+        $c = $script:Cln
+        if ($c.Step -eq 'unplug') {
+            $present = @(Get-DeviceNodesFor $c.VidPid $false $true)
+            $ghosts = @(Get-DeviceNodesFor $c.VidPid $c.AnyPid.Checked $false | Where-Object { -not $_.Present } | Sort-Object InstanceId)
+            $keep = @{}
+            for ($i = 0; $i -lt $c.List.Items.Count; $i++) { if (-not $c.List.GetItemChecked($i)) { $keep[[string]$c.Ghosts[$i].InstanceId] = $true } }
+            $sig = ($ghosts | ForEach-Object { $_.InstanceId }) -join '|'
+            if ($sig -ne $c.Sig) {
+                $c.Sig = $sig
+                $c.Ghosts = $ghosts
+                $c.List.BeginUpdate(); $c.List.Items.Clear()
+                foreach ($g in $ghosts) {
+                    $i = $c.List.Items.Add("$($g.FriendlyName)   [$($g.Class)]   $($g.InstanceId)")
+                    $c.List.SetItemChecked($i, -not $keep.ContainsKey([string]$g.InstanceId))
+                }
+                $c.List.EndUpdate()
+            }
+            if ($present.Count -gt 0) {
+                $c.State.Text = "Still connected ($($present.Count) entr$(if ($present.Count -eq 1) { 'y' } else { 'ies' })). Unplug $($c.Name) to continue..."
+                $c.State.ForeColor = $script:Theme.Warn
+                $c.Go.Enabled = $false
+            } else {
+                $c.State.Text = "Unplugged. $($ghosts.Count) remembered entr$(if ($ghosts.Count -eq 1) { 'y' } else { 'ies' }) found. Click Clean up."
+                $c.State.ForeColor = $script:Theme.Ok
+                $c.Go.Enabled = $ghosts.Count -gt 0 -or $c.ResetDi.Checked
+            }
+        } elseif ($c.Step -eq 'plugin') {
+            $present = @(Get-DeviceNodesFor $c.VidPid $false $true)
+            $hid = @($present | Where-Object { $_.InstanceId -like 'HID\*' -and $_.Status -eq 'OK' })
+            if ($hid.Count -gt 0) {
+                $c.Step = 'done'
+                $c.Timer.Stop()
+                $c.State.Text = "$($c.Name) is back and set up again."
+                $c.State.ForeColor = $script:Theme.Ok
+                $c.Close.Text = 'Done'
+                & $c.Finish $hid
+            } else {
+                $c.State.Text = "Waiting for $($c.Name) to be plugged back in..."
+                $c.State.ForeColor = $script:Theme.Accent
+            }
+        }
+    }
+
+    $C.Finish = {
+        param($hid)
+        $c = $script:Cln
+        $ids = @($hid | ForEach-Object { [string]$_.InstanceId })
+        $lost = @()
+        foreach ($p in @($script:Profiles | Where-Object { @($_.DeviceIds | Where-Object { $_ -match [regex]::Escape($c.VidPid) }).Count -gt 0 })) {
+            $old = @($p.DeviceIds | Where-Object { $_ -match [regex]::Escape($c.VidPid) })
+            if (@($old | Where-Object { $ids -contains $_ }).Count -eq 0) { $lost += $p.Name }
+        }
+        $msg = "Removed $($c.Removed) remembered entries."
+        if ($c.Failed.Count) { $msg += " $($c.Failed.Count) couldn't be removed." }
+        if ($lost.Count) {
+            $msg += "`n`nWindows gave it a new device ID, so these profiles no longer include it: $($lost -join ', '). Open the profile's Controllers page, tick $($c.Name) again and save. (Plugging into the original USB port usually keeps the old ID.)"
+        } else {
+            $msg += "`n`nYour profiles still recognise it."
+        }
+        $msg += "`n`nOpen Game Controllers to check that it's listed."
+        Write-Log "Unplug & clean up for $($c.Name) finished: $($c.Removed) removed, $($c.Failed.Count) failed, new IDs $($ids -join ', ')."
+        $c.Info.Text = $msg
+        Restore-ProfileDeviceState
+        Request-DeviceScan $false
+    }
+
+    $C.Timer = New-Object System.Windows.Forms.Timer
+    $C.Timer.Interval = 2000
+    $C.Timer.Add_Tick({ try { & $script:Cln.Refresh } catch { Write-Log "Clean up refresh: $($_.Exception.Message)" 'Debug' } })
+    $C.AnyPid.Add_CheckedChanged({ $script:Cln.Sig = $null; & $script:Cln.Refresh })
+
+    $C.Go.Add_Click({
+        $c = $script:Cln
+        $picked = @()
+        foreach ($i in $c.List.CheckedIndices) { $picked += $c.Ghosts[$i] }
+        $c.Go.Enabled = $false
+        $c.Timer.Stop()
+        Set-Busy "Removing $($picked.Count) remembered entr$(if ($picked.Count -eq 1) { 'y' } else { 'ies' })..."
+        $was = $script:InPoll
+        $script:InPoll = $true
+        try {
+            if ($c.ResetDi.Checked) {
+                $vps = @($c.VidPid) + @($picked | ForEach-Object { if ($_.InstanceId -match 'VID_[0-9A-F]{4}&PID_[0-9A-F]{4}') { $Matches[0].ToUpperInvariant() } }) | Where-Object { $_ } | Select-Object -Unique
+                [void](Backup-JoyRegistry 'cleanup' @($vps))
+                foreach ($root in @(Get-JoyTableRoots)) {
+                    $t = Read-JoyTable $root
+                    foreach ($slot in @($t.Keys)) { if ($vps -contains $t[$slot].OEMName) { Clear-JoySlot $root $slot } }
+                }
+                foreach ($v in $vps) {
+                    foreach ($loc in @(@('HKCU', "$($script:JoyPropsBase)\DirectInput\$v"), @('HKCU', "$($script:JoyPropsBase)\Joystick\OEM\$v"), @('HKLM', "$($script:JoyPropsBase)\Joystick\OEM\$v"))) {
+                        try { (Get-RegHive $loc[0]).DeleteSubKeyTree($loc[1], $false) } catch { }
+                    }
+                }
+                Write-Log "Unplug & clean up: cleared joystick IDs and DirectInput cache for $($vps -join ', ')."
+            }
+            # Children first (HID before USB interface before USB parent) so nothing is re-created mid-way
+            $ordered = @($picked | Sort-Object @{ Expression = { if ($_.InstanceId -like 'HID\*') { 0 } elseif ($_.InstanceId -match '&MI_') { 1 } else { 2 } } })
+            $n = 0
+            foreach ($g in $ordered) {
+                $n++
+                $script:UI.StatusText.Text = "Removing $n of $($ordered.Count): $($g.FriendlyName)"
+                $out = (& pnputil.exe /remove-device "$($g.InstanceId)" 2>&1) -join ' '
+                if ($LASTEXITCODE -eq 0) { $c.Removed++; Write-Log "Removed remembered device $($g.FriendlyName) ($($g.InstanceId))." 'Debug' }
+                else { $c.Failed += "$($g.FriendlyName): $out" }
+                [System.Windows.Forms.Application]::DoEvents()
+            }
+            if ($script:JoyIdApiOk) { [JoyIdProbe]::NotifyChanged() }
+        } finally {
+            $script:InPoll = $was
+            Clear-Busy "Removed $($c.Removed) remembered entr$(if ($c.Removed -eq 1) { 'y' } else { 'ies' })."
+        }
+        $c.List.Items.Clear()
+        $c.AnyPid.Enabled = $false; $c.ResetDi.Enabled = $false
+        $txt = "Cleaned up: removed $($c.Removed) entr$(if ($c.Removed -eq 1) { 'y' } else { 'ies' })."
+        if ($c.Failed.Count) { $txt += " Couldn't remove $($c.Failed.Count): $(($c.Failed | Select-Object -First 3) -join '; ')" }
+        $c.Info.Text = "$txt`n`nNow plug $($c.Name) back into the same USB port. Windows will install it fresh; this window notices when it's ready."
+        $c.Step = 'plugin'
+        $c.Timer.Start()
+        & $c.Refresh
+    })
+
+    $f.Add_FormClosed({ try { $script:Cln.Timer.Stop(); $script:Cln.Timer.Dispose() } catch { } })
+    & $C.Refresh
+    $C.Timer.Start()
+    [void]$f.ShowDialog($script:UI.Form)
+    $f.Dispose()
+    $script:Cln = $null
+}
+
 function Remove-GhostDevices {
     Set-Busy 'Looking for ghost devices...'
     $ghosts = @()
@@ -7348,16 +7518,17 @@ function Initialize-ManagerWindow {
 
     $y2 = $H - 108
     $lr = New-UiLabel 'Reset tools:' 12 ($y2 + 6) 90 20 'Bottom,Left'
-    $ui.BtnIdReconnect = New-UiButton 'Reconnect controllers' 104 $y2 170 30 'Bottom,Left'
-    $ui.BtnIdRebuild = New-UiButton 'Rebuild all IDs' 280 $y2 140 30 'Bottom,Left'
-    $ui.BtnIdGhosts = New-UiButton 'Remove ghost devices' 426 $y2 170 30 'Bottom,Left'
-    $ui.BtnIdRestore = New-UiButton 'Restore backup' 602 $y2 130 30 'Bottom,Left'
-    $ui.BtnIdBackups = New-UiButton 'Backups folder' 738 $y2 130 30 'Bottom,Left'
+    $ui.BtnIdReconnect = New-UiButton 'Reconnect controllers' 104 $y2 150 30 'Bottom,Left'
+    $ui.BtnIdRebuild = New-UiButton 'Rebuild all IDs' 260 $y2 120 30 'Bottom,Left'
+    $ui.BtnIdGhosts = New-UiButton 'Remove ghost devices' 386 $y2 160 30 'Bottom,Left'
+    $ui.BtnIdUnplug = New-UiButton 'Unplug && clean up...' 552 $y2 160 30 'Bottom,Left'
+    $ui.BtnIdRestore = New-UiButton 'Restore backup' 718 $y2 116 30 'Bottom,Left'
+    $ui.BtnIdBackups = New-UiButton 'Backups' 840 $y2 90 30 'Bottom,Left'
     $ui.BtnIdJoyCpl = New-UiButton 'Game Controllers' ($W - 152) $y2 140 30 'Bottom,Right'
 
     $ui.IdTips = New-UiLabel "Tips: activate the profile that uses a controller before fixing it (disabled controllers can't be tested). IDs are stored per controller model, so two identical controllers can't be told apart. Moving IDs can change which controller a game treats as joystick 1, so check your bindings afterwards." 12 ($H - 64) ($W - 24) 54 'Bottom,Left,Right'
     $ui.IdTips.ForeColor = $script:Theme.Muted
-    $cIds.Controls.AddRange(@($ih, $ui.IdList, $ui.IdProblems, $ui.IdShowEmpty, $ui.IdUserNote, $ui.BtnIdRefresh, $lmv, $ui.IdMoveTo, $ui.BtnIdMove, $ui.BtnIdClear, $ui.BtnIdReset, $ui.BtnIdDiag, $ui.BtnIdFix, $lr, $ui.BtnIdReconnect, $ui.BtnIdRebuild, $ui.BtnIdGhosts, $ui.BtnIdRestore, $ui.BtnIdBackups, $ui.BtnIdJoyCpl, $ui.IdTips))
+    $cIds.Controls.AddRange(@($ih, $ui.IdList, $ui.IdProblems, $ui.IdShowEmpty, $ui.IdUserNote, $ui.BtnIdRefresh, $lmv, $ui.IdMoveTo, $ui.BtnIdMove, $ui.BtnIdClear, $ui.BtnIdReset, $ui.BtnIdDiag, $ui.BtnIdFix, $lr, $ui.BtnIdReconnect, $ui.BtnIdRebuild, $ui.BtnIdGhosts, $ui.BtnIdUnplug, $ui.BtnIdRestore, $ui.BtnIdBackups, $ui.BtnIdJoyCpl, $ui.IdTips))
     $ui.IdList.Size = UiSz ($W - 24) ($H - 260 - 48 - 8)
 
     # Dock every canvas into its page now that all controls are placed
@@ -7598,6 +7769,11 @@ function Register-ManagerEvents {
     })
     $ui.BtnIdRebuild.Add_Click({ Invoke-JoyIdAction { Invoke-JoyIdRebuild } })
     $ui.BtnIdGhosts.Add_Click({ Invoke-JoyIdAction { Remove-GhostDevices } })
+    $ui.BtnIdUnplug.Add_Click({
+        $r = Get-SelectedJoyIdRow
+        if (-not $r -or -not $r.VidPid) { [void][System.Windows.Forms.MessageBox]::Show('Select the controller to clean up in the list first.', $script:AppName); return }
+        Invoke-JoyIdAction { Show-UnplugCleanup $r }
+    })
     $ui.BtnIdRestore.Add_Click({ Invoke-JoyIdAction { Restore-JoyBackup } })
     $ui.BtnIdBackups.Add_Click({
         if (-not (Test-Path -LiteralPath $script:JoyBackupDir)) { New-Item -ItemType Directory -Path $script:JoyBackupDir -Force | Out-Null }
