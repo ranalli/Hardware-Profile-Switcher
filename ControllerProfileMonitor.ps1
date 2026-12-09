@@ -36,7 +36,7 @@
 #>
 
 # Bump this before publishing a new release: running copies compare it with the published script to detect updates.
-$script:AppVersion  = '6.4.0'
+$script:AppVersion  = '6.4.1'
 $script:AppName     = 'Controller Profile Monitor'
 # Published copy of this script, used by Check for Updates (and as the install source when run via irm | iex).
 $script:RepoScriptUrl = 'https://raw.githubusercontent.com/ranalli/Hardware-Profile-Switcher/refs/heads/main/ControllerProfileMonitor.ps1'
@@ -4284,45 +4284,97 @@ function Get-OemDisplayName([string]$VidPid) {
 }
 
 # One row per ID slot (1-16) plus rows for connected controllers that have no ID
-# ---------- Per-device saved joystick ID ("Joystick Id" under the device's Device Parameters key) ----------
-# DirectInput remembers which joystick ID it gave each controller. Two connected controllers with the same saved
-# ID clash: only one of them is listed to games and joy.cpl. Values are 0-based (0 = joy.cpl ID 1).
+# ---------- Saved joystick IDs (DirectInput's per-model record) ----------
+# DirectInput remembers the joystick ID it gave each controller under
+#   HKCU\...\MediaProperties\PrivateProperties\DirectInput\VID_xxxx&PID_xxxx\Calibration\<n>   value "Joystick Id"
+# (one <n> per connected controller of that model, 0-based IDs: 0 = joy.cpl ID 1). If two connected controllers have
+# the same saved ID, DirectInput lists only one of them, so the other disappears from games and joy.cpl.
+# Older setups may keep it under the device's own "Device Parameters" key instead; both are read.
 $script:EnumBase = 'SYSTEM\CurrentControlSet\Enum'
+
+function Read-RegJoyIdValue($Key) {
+    if (-not $Key) { return $null }
+    $v = $Key.GetValue('Joystick Id')
+    if ($v -is [byte[]] -and $v.Length -ge 4) { return [BitConverter]::ToInt32($v, 0) }
+    if ($v -is [int]) { return $v }
+    return $null
+}
+
+# Every Calibration entry for every model: @{ Root; VidPid; Index; Id; Path }
+function Get-DiCalibEntries([string]$OnlyVidPid = '') {
+    $out = @()
+    foreach ($root in @('HKCU', 'HKLM')) {
+        $base = (Get-RegHive $root).OpenSubKey("$($script:JoyPropsBase)\DirectInput")
+        if (-not $base) { continue }
+        try {
+            foreach ($model in $base.GetSubKeyNames()) {
+                if ($model -notmatch '^VID_[0-9A-F]{4}&PID_[0-9A-F]{4}$') { continue }
+                if ($OnlyVidPid -and $model -ne $OnlyVidPid) { continue }
+                $cal = $base.OpenSubKey("$model\Calibration")
+                if (-not $cal) { continue }
+                try {
+                    foreach ($n in @($cal.GetSubKeyNames() | Sort-Object { [int]($_ -replace '\D', '0') })) {
+                        $ck = $cal.OpenSubKey($n)
+                        try {
+                            $out += [pscustomobject]@{ Root = $root; VidPid = $model.ToUpperInvariant(); Index = $n; Id = (Read-RegJoyIdValue $ck); Path = "$($script:JoyPropsBase)\DirectInput\$model\Calibration\$n" }
+                        } finally { if ($ck) { $ck.Close() } }
+                    }
+                } finally { $cal.Close() }
+            }
+        } finally { $base.Close() }
+    }
+    return $out
+}
+
+# The Calibration entry that belongs to a device: the k-th entry of its model for the k-th connected device of that model
+function Get-DeviceCalibEntry([string]$InstanceId) {
+    if ($InstanceId -notmatch 'VID_[0-9A-F]{4}&PID_[0-9A-F]{4}') { return $null }
+    $vp = $Matches[0].ToUpperInvariant()
+    $same = @($script:DeviceCache | Where-Object { $_ -and $_.IsGameController -and ([string]$_.VidPid).ToUpperInvariant() -eq $vp } | Sort-Object InstanceId)
+    $k = 0
+    for ($i = 0; $i -lt $same.Count; $i++) { if ($same[$i].InstanceId -eq $InstanceId) { $k = $i } }
+    $entries = @(Get-DiCalibEntries $vp | Where-Object { $_.Root -eq 'HKCU' })
+    if ($entries.Count -eq 0) { $entries = @(Get-DiCalibEntries $vp | Where-Object { $_.Root -eq 'HKLM' }) }
+    if ($entries.Count -eq 0) { return $null }
+    if ($k -ge $entries.Count) { $k = $entries.Count - 1 }
+    return $entries[$k]
+}
 
 function Get-DeviceJoyId([string]$InstanceId) {
     if (-not $InstanceId) { return $null }
+    $e = Get-DeviceCalibEntry $InstanceId
+    if ($e -and $null -ne $e.Id) { return [int]$e.Id }
     $k = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey("$($script:EnumBase)\$InstanceId\Device Parameters")
     if (-not $k) { return $null }
-    try {
-        $v = $k.GetValue('Joystick Id')
-        if ($v -is [byte[]] -and $v.Length -ge 4) { return [BitConverter]::ToInt32($v, 0) }
-        if ($v -is [int]) { return $v }
-        return $null
-    } finally { $k.Close() }
+    try { return (Read-RegJoyIdValue $k) } finally { $k.Close() }
+}
+
+function Write-RegJoyIdValue($Key, $Id) {
+    if ($null -eq $Id) { $Key.DeleteValue('Joystick Id', $false); return }
+    $isDword = $false
+    try { $isDword = ($Key.GetValueKind('Joystick Id') -eq [Microsoft.Win32.RegistryValueKind]::DWord) } catch { }
+    if ($isDword) { $Key.SetValue('Joystick Id', [int]$Id, [Microsoft.Win32.RegistryValueKind]::DWord) }
+    else { $Key.SetValue('Joystick Id', [BitConverter]::GetBytes([int]$Id), [Microsoft.Win32.RegistryValueKind]::Binary) }
 }
 
 function Set-DeviceJoyId([string]$InstanceId, $Id) {
-    $k = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey("$($script:EnumBase)\$InstanceId\Device Parameters", $true)
-    if (-not $k) { $k = [Microsoft.Win32.Registry]::LocalMachine.CreateSubKey("$($script:EnumBase)\$InstanceId\Device Parameters") }
-    try {
-        if ($null -eq $Id) { $k.DeleteValue('Joystick Id', $false); return }
-        $kind = [Microsoft.Win32.RegistryValueKind]::Binary
-        try { if ($k.GetValueKind('Joystick Id') -eq [Microsoft.Win32.RegistryValueKind]::DWord) { $kind = [Microsoft.Win32.RegistryValueKind]::DWord } } catch { }
-        if ($kind -eq [Microsoft.Win32.RegistryValueKind]::DWord) { $k.SetValue('Joystick Id', [int]$Id, $kind) }
-        else { $k.SetValue('Joystick Id', [BitConverter]::GetBytes([int]$Id), $kind) }
-    } finally { $k.Close() }
+    $done = $false
+    $e = Get-DeviceCalibEntry $InstanceId
+    if ($e) {
+        $k = (Get-RegHive $e.Root).OpenSubKey($e.Path, $true)
+        if ($k) { try { Write-RegJoyIdValue $k $Id; $done = $true } finally { $k.Close() } }
+    }
+    # Also keep a device-level value in step if Windows created one
+    $dk = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey("$($script:EnumBase)\$InstanceId\Device Parameters", $true)
+    if ($dk) {
+        try { if ($null -ne (Read-RegJoyIdValue $dk)) { Write-RegJoyIdValue $dk $Id; $done = $true } } finally { $dk.Close() }
+    }
+    if (-not $done) { Write-Log "Joystick IDs: no saved ID entry exists yet for $InstanceId." 'Debug' }
 }
 
 function Backup-DeviceJoyIds([string]$Reason, [string[]]$InstanceIds) {
-    if (-not (Test-Path -LiteralPath $script:JoyBackupDir)) { New-Item -ItemType Directory -Path $script:JoyBackupDir -Force | Out-Null }
-    $stamp = Get-Date -Format 'yyyyMMdd_HHmmss'
-    $n = 0
-    foreach ($id in @($InstanceIds | Where-Object { $_ } | Select-Object -Unique)) {
-        $n++
-        $file = Join-Path $script:JoyBackupDir ("{0}_{1}_Device{2}_{3}.reg" -f $stamp, ($Reason -replace '[^A-Za-z0-9]', ''), $n, (($id -replace '^.*\\(VID_[0-9A-F]{4}&PID_[0-9A-F]{4}).*$', '$1') -replace '[^A-Za-z0-9_]', '_'))
-        & reg.exe export "HKLM\$($script:EnumBase)\$id\Device Parameters" $file /y 2>&1 | Out-Null
-    }
-    if ($n) { Write-Log "Joystick IDs: backed up the saved IDs of $n device(s) before '$Reason'." 'Debug' }
+    $vps = @($InstanceIds | Where-Object { $_ -match 'VID_[0-9A-F]{4}&PID_[0-9A-F]{4}' } | ForEach-Object { [regex]::Match($_, 'VID_[0-9A-F]{4}&PID_[0-9A-F]{4}').Value.ToUpperInvariant() } | Select-Object -Unique)
+    if ($vps.Count) { [void](Backup-JoyRegistry $Reason $vps) }
 }
 
 # Saved IDs for the present game controllers: list of @{ Device; Id }
@@ -6569,6 +6621,20 @@ function Invoke-ControllerDiagnosis($Row) {
                     $causes.Insert(0, 'Joystick ID clash: this controller has the same saved ID as another connected controller, so DirectInput shows only one of them. Click Fix problems to give it a free ID.')
                 }
             }
+            $out.Add('')
+        }
+        $allCal = @(Get-DiCalibEntries)
+        if ($allCal.Count) {
+            $out.Add('All saved DirectInput IDs (every model Windows remembers):')
+            foreach ($ce in $allCal) {
+                $nm = Get-OemDisplayName $ce.VidPid
+                $present = @($script:DeviceCache | Where-Object { $_ -and ([string]$_.VidPid).ToUpperInvariant() -eq $ce.VidPid } | Select-Object -First 1)
+                $st = if ($present.Count) { "[$($present[0].Status)]" } else { '[not connected]' }
+                $out.Add("  $($ce.Root) $($ce.VidPid) #$($ce.Index): $(if ($null -ne $ce.Id) { "ID $($ce.Id + 1)" } else { 'no ID' })  $nm $st")
+            }
+            $out.Add('')
+        } else {
+            $out.Add('No saved DirectInput IDs found at all.')
             $out.Add('')
         }
 
