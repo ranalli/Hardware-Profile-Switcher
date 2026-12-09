@@ -36,7 +36,7 @@
 #>
 
 # Bump this before publishing a new release: running copies compare it with the published script to detect updates.
-$script:AppVersion  = '6.6.0'
+$script:AppVersion  = '6.6.1'
 $script:AppName     = 'Controller Profile Monitor'
 # Published copy of this script, used by Check for Updates (and as the install source when run via irm | iex).
 $script:RepoScriptUrl = 'https://raw.githubusercontent.com/ranalli/Hardware-Profile-Switcher/refs/heads/main/ControllerProfileMonitor.ps1'
@@ -1996,7 +1996,10 @@ public static class DiProbe
     }
 
     // Game controllers DirectInput can see right now (DI8DEVCLASS_GAMECTRL, attached only)
-    public static DiDeviceInfo[] Enumerate()
+    public static DiDeviceInfo[] Enumerate() { return Enumerate(1); }
+
+    // flags: 1 = DIEDFL_ATTACHEDONLY, 0 = every device DirectInput knows (attached or not)
+    public static DiDeviceInfo[] Enumerate(int flags)
     {
         found = new List<DiDeviceInfo>();
         LastError = "";
@@ -2008,7 +2011,7 @@ public static class DiProbe
             if (hr != 0 || o == null) { LastError = "DirectInput8Create failed: 0x" + hr.ToString("X8"); return found.ToArray(); }
             IDirectInput8WMin di = (IDirectInput8WMin)o;
             DiEnumCallback cb = new DiEnumCallback(OnDevice);
-            hr = di.EnumDevices(4, cb, IntPtr.Zero, 1);
+            hr = di.EnumDevices(4, cb, IntPtr.Zero, flags);
             GC.KeepAlive(cb);
             if (hr != 0) LastError = "EnumDevices failed: 0x" + hr.ToString("X8");
             Marshal.ReleaseComObject(o);
@@ -5124,13 +5127,17 @@ function Invoke-JoyIdFix {
                 try { Close-ControllerGrabbers $apps } finally { Clear-Busy }
             }
             foreach ($root in @(Get-JoyTableRoots)) { foreach ($r in $clear) { Clear-JoySlot $root $r.Slot } }
-            if ($needSync) { try { Sync-JoyTableToSavedIds $alignment } catch { Write-Log "Joystick IDs: couldn't line up the table: $($_.Exception.Message)" } }
             foreach ($gf in $guidFixes) { try { [void](Remove-DiGuidRecords $gf.VidPid $gf.Guid) } catch { Write-Log "Joystick IDs: couldn't remove GUID records: $($_.Exception.Message)" } }
             foreach ($inst in @($newIds.Keys)) {
                 try {
                     Set-DeviceJoyId $inst $newIds[$inst]
                     Write-Log "Joystick IDs: set the saved joystick ID of $inst to $($newIds[$inst] + 1) (was clashing)."
                 } catch { Write-Log "Joystick IDs: couldn't set the saved ID of $($inst): $($_.Exception.Message)" }
+            }
+            # Line the table up with the saved IDs as they are now (after any new IDs above)
+            $alignNow = @(Get-JoyTableAlignment $null)
+            if (@($alignNow | Where-Object { -not $_.Aligned -and $_.Slot -ge 1 }).Count) {
+                try { Sync-JoyTableToSavedIds $alignNow } catch { Write-Log "Joystick IDs: couldn't line up the table: $($_.Exception.Message)" }
             }
             Write-Log "Joystick IDs: fix closed $($apps.Count) program(s), cleared $($clear.Count) ID(s) and reconnects $($reconnect.Count) controller(s)."
             Invoke-ControllerReconnect @($reconnect | Where-Object { $ifaceFix.InstanceId -notcontains $_.InstanceId }) 1500 'Re-registering controllers'
@@ -6919,6 +6926,7 @@ if ($Mode -eq 'notify') {
     }
     foreach ($d in @([DiProbe]::Enumerate())) { 'DEV|{0:X4}|{1:X4}|{2}|{3}' -f $d.Vid, $d.Pid, $d.Instance, $d.Product }
     if ([DiProbe]::LastError) { "ERR|$([DiProbe]::LastError)" }
+    foreach ($d in @([DiProbe]::Enumerate(0))) { 'ALL|{0:X4}|{1:X4}|{2}|{3}' -f $d.Vid, $d.Pid, $d.Instance, $d.Product }
     'DONE'
 }
 '@
@@ -6971,6 +6979,7 @@ function Get-DirectInputVidPids([switch]$Fresh) {
         $slots[[int]$x[1]] = @{ Result = [int]$x[2]; Axes = [int]$x[3]; Buttons = [int]$x[4] }
     }
     $script:SlotCache = $slots
+    $script:DiKnownAll = @($lines | Where-Object { $_ -like 'ALL|*' } | ForEach-Object { $x = $_ -split '\|', 5; [pscustomobject]@{ VidPid = "VID_$($x[1])&PID_$($x[2])"; Guid = $x[3]; Name = $x[4] } })
     $script:DiInstances = @($lines | Where-Object { $_ -like 'DEV|*' } | ForEach-Object { $x = $_ -split '\|', 5; [pscustomobject]@{ VidPid = "VID_$($x[1])&PID_$($x[2])"; Guid = $x[3]; Name = $x[4] } })
     $script:DiCache = $list
     $script:DiCacheTime = [DateTime]::UtcNow
@@ -7046,7 +7055,17 @@ function Invoke-ControllerDiagnosis($Row) {
             $seen = @($di | Where-Object { $_ -eq $vp }).Count
             $out.Add("DirectInput (games, joy.cpl) sees $(@($di).Count) controller(s): $((@($di | Select-Object -Unique)) -join ', ')")
             if ($seen -gt 0) { $out.Add("[OK] DirectInput sees this controller.") }
-            else { $out.Add("[PROBLEM] DirectInput does NOT see this controller."); $causes.Add('DirectInput cannot use the controller (see the checks below).') }
+            else {
+                $out.Add("[PROBLEM] DirectInput does NOT see this controller.")
+                $known = @($script:DiKnownAll | Where-Object { $_.VidPid -eq $vp })
+                if ($known.Count) {
+                    $out.Add("[!] DirectInput does know it ($($known[0].Guid) $($known[0].Name)) but reports it as NOT ATTACHED.")
+                    $causes.Add("DirectInput has the controller on record but treats it as unplugged. Its saved records point at a device instance or ID that no longer matches; Reset all DirectInput data (with the controller's extra interfaces disabled) usually clears this.")
+                } else {
+                    $out.Add('[!] DirectInput has no record of it at all (not even as unplugged).')
+                    $causes.Add('DirectInput cannot use the controller (see the checks below).')
+                }
+            }
         }
         $out.Add('')
 
