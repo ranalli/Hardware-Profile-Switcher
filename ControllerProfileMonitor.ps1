@@ -36,7 +36,7 @@
 #>
 
 # Bump this before publishing a new release: running copies compare it with the published script to detect updates.
-$script:AppVersion  = '6.8.0'
+$script:AppVersion  = '6.8.1'
 $script:AppName     = 'Controller Profile Monitor'
 # Published copy of this script, used by Check for Updates (and as the install source when run via irm | iex).
 $script:RepoScriptUrl = 'https://raw.githubusercontent.com/ranalli/Hardware-Profile-Switcher/refs/heads/main/ControllerProfileMonitor.ps1'
@@ -2273,19 +2273,46 @@ public static class ProcWatch
     static volatile bool dirty = true;
     static ManagementEventWatcher startW, stopW;
 
+    public static string LastError = "";
+    public static string Mode = "";
+
+    // WMI event subscriptions are set up on an MTA thread (the UI thread is STA, where this can fail)
     public static bool Start()
+    {
+        bool ok = false;
+        System.Threading.Thread t = new System.Threading.Thread(delegate ()
+        {
+            ok = TryStart("SELECT ProcessName FROM Win32_ProcessStartTrace", "SELECT ProcessName FROM Win32_ProcessStopTrace", "process trace events");
+            if (!ok)
+            {
+                string first = LastError;
+                // Fallback: WMI checks for new/ended processes itself every 2 s (still far cheaper than scanning from PowerShell)
+                ok = TryStart("SELECT * FROM __InstanceCreationEvent WITHIN 2 WHERE TargetInstance ISA 'Win32_Process'",
+                              "SELECT * FROM __InstanceDeletionEvent WITHIN 2 WHERE TargetInstance ISA 'Win32_Process'", "WMI process events (2 s)");
+                if (!ok) LastError = first + " | fallback: " + LastError;
+            }
+        });
+        t.SetApartmentState(System.Threading.ApartmentState.MTA);
+        t.IsBackground = true;
+        t.Start();
+        t.Join(15000);
+        return ok;
+    }
+
+    static bool TryStart(string startQuery, string stopQuery, string mode)
     {
         try
         {
-            startW = new ManagementEventWatcher(new WqlEventQuery("SELECT ProcessName FROM Win32_ProcessStartTrace"));
-            stopW = new ManagementEventWatcher(new WqlEventQuery("SELECT ProcessName FROM Win32_ProcessStopTrace"));
+            startW = new ManagementEventWatcher(new ManagementScope(@"\\.\root\cimv2"), new WqlEventQuery(startQuery));
+            stopW = new ManagementEventWatcher(new ManagementScope(@"\\.\root\cimv2"), new WqlEventQuery(stopQuery));
             startW.EventArrived += OnEvent;
             stopW.EventArrived += OnEvent;
             startW.Start();
             stopW.Start();
+            Mode = mode;
             return true;
         }
-        catch { Stop(); return false; }
+        catch (Exception ex) { LastError = ex.GetType().Name + ": " + ex.Message; Stop(); return false; }
     }
 
     static void OnEvent(object sender, EventArrivedEventArgs e) { dirty = true; }
@@ -6698,7 +6725,8 @@ function Update-ManagerHeader {
         $ui.MicPill.Text = 'MIC MUTED'; $ui.MicPill.BackColor = $script:Theme.Ok
     }
     $ui.BtnPause.Text = if ($script:IsPaused) { 'Resume poller' } else { 'Pause poller' }
-    $ui.StatusRight.Text = "Polling every $([int]($script:PollMs / 1000)) s  |  v$($script:AppVersion)"
+    $pollText = if ($script:IsPaused) { 'Poller paused' } elseif ($script:ProcWatchOk) { "Event-driven (check every $($script:PollHeartbeatSec) s)" } else { "Polling every $([int]($script:PollMs / 1000)) s" }
+    $ui.StatusRight.Text = "$pollText  |  v$($script:AppVersion)"
     $ui.ProfileList.Invalidate()
     if ($ui.ProfileManual) {
         $p = Get-SelectedProfile
@@ -9769,7 +9797,8 @@ if (-not $script:JoyAvailable) { Write-Log "Controller test unavailable: $($scri
 Check-Pollers
 if ($script:ProcWatchLoaded) {
     try { $script:ProcWatchOk = [ProcWatch]::Start() } catch { $script:ProcWatchOk = $false }
-    Write-Log $(if ($script:ProcWatchOk) { 'Process events active: the poller only runs when a program starts or stops (plus a 15 s check).' } else { 'Process events unavailable; polling every 3 s instead.' })
+    if ($script:ProcWatchOk) { Write-Log "Process events active ($([ProcWatch]::Mode)): the poller only runs when a program starts or stops, plus a check every $($script:PollHeartbeatSec) s." }
+    else { Write-Log "Process events unavailable ($([ProcWatch]::LastError)); polling every $([int]($script:PollMs / 1000)) s instead." }
 }
 $script:StartupDone = $true
 $script:Timer.Start()
