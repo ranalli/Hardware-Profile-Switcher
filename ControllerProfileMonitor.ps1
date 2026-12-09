@@ -36,7 +36,7 @@
 #>
 
 # Bump this before publishing a new release: running copies compare it with the published script to detect updates.
-$script:AppVersion  = '6.3.0'
+$script:AppVersion  = '6.3.1'
 $script:AppName     = 'Controller Profile Monitor'
 # Published copy of this script, used by Check for Updates (and as the install source when run via irm | iex).
 $script:RepoScriptUrl = 'https://raw.githubusercontent.com/ranalli/Hardware-Profile-Switcher/refs/heads/main/ControllerProfileMonitor.ps1'
@@ -1928,6 +1928,112 @@ public static class JoyIdProbe
     $script:JoyIdApiOk = $true
 } catch {
     $script:JoyIdApiError = $_.Exception.Message
+}
+
+# ---------- DirectInput enumeration + HID open test (what games actually see) ----------
+$script:DiApiOk = $false
+try {
+    Add-Type -Language CSharp -IgnoreWarnings -ErrorAction Stop -TypeDefinition @'
+using System;
+using System.Collections.Generic;
+using System.Runtime.InteropServices;
+
+[ComImport, Guid("BF798031-483A-4DA2-AA99-5D64ED369700"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+public interface IDirectInput8WMin
+{
+    [PreserveSig] int CreateDevice(ref Guid rguid, out IntPtr dev, IntPtr outer);
+    [PreserveSig] int EnumDevices(int devType, DiEnumCallback cb, IntPtr pvRef, int flags);
+    [PreserveSig] int GetDeviceStatus(ref Guid rguid);
+}
+
+[UnmanagedFunctionPointer(CallingConvention.StdCall)]
+public delegate int DiEnumCallback(IntPtr lpddi, IntPtr pvRef);
+
+public class DiDeviceInfo
+{
+    public string Name;
+    public string Product;
+    public int Vid;
+    public int Pid;
+    public int UsagePage;
+    public int Usage;
+    public int DevType;
+}
+
+public static class DiProbe
+{
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    struct DIDEVICEINSTANCEW
+    {
+        public int dwSize;
+        public Guid guidInstance;
+        public Guid guidProduct;
+        public int dwDevType;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 260)] public string tszInstanceName;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 260)] public string tszProductName;
+        public Guid guidFFDriver;
+        public ushort wUsagePage;
+        public ushort wUsage;
+    }
+
+    [DllImport("dinput8.dll")]
+    static extern int DirectInput8Create(IntPtr hinst, int version, ref Guid riid, [MarshalAs(UnmanagedType.IUnknown)] out object ppv, IntPtr outer);
+    [DllImport("kernel32.dll")] static extern IntPtr GetModuleHandle(IntPtr name);
+    [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+    static extern IntPtr CreateFileW(string path, uint access, uint share, IntPtr sec, uint disp, uint flags, IntPtr tmpl);
+    [DllImport("kernel32.dll")] static extern bool CloseHandle(IntPtr h);
+
+    public static string LastError = "";
+    static List<DiDeviceInfo> found;
+
+    static int OnDevice(IntPtr p, IntPtr r)
+    {
+        DIDEVICEINSTANCEW d = (DIDEVICEINSTANCEW)Marshal.PtrToStructure(p, typeof(DIDEVICEINSTANCEW));
+        DiDeviceInfo i = new DiDeviceInfo();
+        i.Name = d.tszInstanceName; i.Product = d.tszProductName;
+        byte[] b = d.guidProduct.ToByteArray();
+        i.Vid = b[0] | (b[1] << 8); i.Pid = b[2] | (b[3] << 8);
+        i.UsagePage = d.wUsagePage; i.Usage = d.wUsage; i.DevType = d.dwDevType;
+        found.Add(i);
+        return 1;
+    }
+
+    // Game controllers DirectInput can see right now (DI8DEVCLASS_GAMECTRL, attached only)
+    public static DiDeviceInfo[] Enumerate()
+    {
+        found = new List<DiDeviceInfo>();
+        LastError = "";
+        try
+        {
+            Guid iid = new Guid("BF798031-483A-4DA2-AA99-5D64ED369700");
+            object o;
+            int hr = DirectInput8Create(GetModuleHandle(IntPtr.Zero), 0x0800, ref iid, out o, IntPtr.Zero);
+            if (hr != 0 || o == null) { LastError = "DirectInput8Create failed: 0x" + hr.ToString("X8"); return found.ToArray(); }
+            IDirectInput8WMin di = (IDirectInput8WMin)o;
+            DiEnumCallback cb = new DiEnumCallback(OnDevice);
+            hr = di.EnumDevices(4, cb, IntPtr.Zero, 1);
+            GC.KeepAlive(cb);
+            if (hr != 0) LastError = "EnumDevices failed: 0x" + hr.ToString("X8");
+            Marshal.ReleaseComObject(o);
+        }
+        catch (Exception ex) { LastError = ex.Message; }
+        return found.ToArray();
+    }
+
+    // 0 = opened fine; 5 = access denied (hidden / filtered); 32 = another program has it open exclusively; 2/3 = not found
+    public static int TryOpen(string path, bool readWrite)
+    {
+        uint access = readWrite ? 0xC0000000u : 0u;
+        IntPtr h = CreateFileW(path, access, 3, IntPtr.Zero, 3, 0, IntPtr.Zero);
+        if (h == new IntPtr(-1)) return Marshal.GetLastWin32Error();
+        CloseHandle(h);
+        return 0;
+    }
+}
+'@
+    $script:DiApiOk = $true
+} catch {
+    $script:DiApiError = $_.Exception.Message
 }
 
 # ---------- Paths & Logging ----------
@@ -4117,6 +4223,7 @@ function Get-JoyIdRows {
     $table = Read-JoyTable $roots[0]
     $games = @($script:DeviceCache | Where-Object { $_ -and $_.IsGameController })
     $rows = [System.Collections.Generic.List[object]]::new()
+    $diSees = Get-DirectInputVidPids
     $slotsByVp = @{}
 
     for ($slot = 1; $slot -le 16; $slot++) {
@@ -4173,7 +4280,12 @@ function Get-JoyIdRows {
         $counted[$vp] = 1 + [int]$counted[$vp]
         $have = if ($slotsByVp.ContainsKey($vp)) { $slotsByVp[$vp].Count } else { 0 }
         if ($counted[$vp] -gt $have) {
-            $rows.Add([pscustomobject]@{ Slot = 0; VidPid = $vp; Kind = 'Missing'; Status = 'NO ID - connected, but not in the table'; Name = [string]$g.ActualProductName; Sees = ''; Users = (Get-DeviceUsers ([string]$g.InstanceId)); Devices = @($g) })
+            if ($null -ne $diSees -and @($diSees | Where-Object { $_ -eq $vp }).Count -gt 0) {
+                $rows.Add([pscustomobject]@{ Slot = 0; VidPid = $vp; Kind = 'NoIdOk'; Status = 'No ID yet - games can see it'; Name = [string]$g.ActualProductName; Sees = 'DirectInput: yes'; Users = (Get-DeviceUsers ([string]$g.InstanceId)); Devices = @($g) })
+            } else {
+                $diText = if ($null -eq $diSees) { '' } else { 'DirectInput: NO' }
+                $rows.Add([pscustomobject]@{ Slot = 0; VidPid = $vp; Kind = 'Missing'; Status = 'NOT SEEN BY GAMES - click Diagnose'; Name = [string]$g.ActualProductName; Sees = $diText; Users = (Get-DeviceUsers ([string]$g.InstanceId)); Devices = @($g) })
+            }
         }
     }
     return $rows
@@ -4200,6 +4312,7 @@ function Invoke-ControllerReconnect([object[]]$Devices, [int]$DelayMs = 1500, [s
             while ([DateTime]::UtcNow -lt $until) { [System.Windows.Forms.Application]::DoEvents(); Start-Sleep -Milliseconds 25 }
         }
         if ($script:JoyIdApiOk) { [JoyIdProbe]::NotifyChanged() }
+        [void](Get-DirectInputVidPids)
     } finally { Clear-Busy "$Why finished." }
 }
 
@@ -4270,9 +4383,10 @@ function Clear-JoySlotFromUi([int]$Slot) {
 function Invoke-JoyIdFix {
     $rows = @(Get-JoyIdRows)
     $clear = @($rows | Where-Object { $_.Slot -gt 0 -and $_.Kind -in @('Broken', 'Stale', 'Duplicate') })
-    $missing = @($rows | Where-Object { $_.Kind -eq 'Missing' })
-    if ($clear.Count -eq 0 -and $missing.Count -eq 0) {
-        $msg = 'No problems found.'
+    $missing = @()
+    if ($clear.Count -eq 0) {
+        $msg = 'Nothing for Fix problems to repair.'
+        if (@($rows | Where-Object { $_.Kind -eq 'Missing' }).Count -gt 0) { $msg += "`n`nA controller isn't seen by games, but its ID isn't the cause. Select it and click Diagnose." }
         if (@($rows | Where-Object { $_.Kind -eq 'Reserved' }).Count -gt 0) {
             $msg += "`n`nSome IDs belong to controllers that a profile has disabled, so they can't be checked right now. Activate the profile that uses them, then check again."
         }
@@ -5763,6 +5877,153 @@ function Get-InteractiveUserWarning {
     return ''
 }
 
+# ---------- "Why can't games see this controller?" ----------
+# Controllers DirectInput (games, joy.cpl) can see, as VID_xxxx&PID_xxxx strings
+function Get-DirectInputVidPids {
+    if (-not $script:DiApiOk) { return $null }
+    $list = @([DiProbe]::Enumerate())
+    if ([DiProbe]::LastError) { Write-Log "DirectInput check: $([DiProbe]::LastError)" 'Debug' }
+    return ,@($list | ForEach-Object { 'VID_{0:X4}&PID_{1:X4}' -f $_.Vid, $_.Pid })
+}
+
+function Get-HidInterfacePath([string]$InstanceId) {
+    # HID\VID_x&PID_y&MI_00\C&123&0&0000 -> \\?\HID#VID_x&PID_y&MI_00#C&123&0&0000#{4d1e55b2-...}
+    return '\\?\' + ($InstanceId -replace '\\', '#') + '#{4d1e55b2-f16f-11cf-88cb-001111000030}'
+}
+
+function Get-RegMultiString([string]$Path, [string]$Name) {
+    try { return @((Get-ItemProperty -LiteralPath $Path -Name $Name -ErrorAction Stop).$Name) } catch { return @() }
+}
+
+function Invoke-ControllerDiagnosis($Row) {
+    $dev = @($Row.Devices | Where-Object { $_.Status -eq 'Enabled' } | Select-Object -First 1)
+    if ($dev.Count -eq 0) { $dev = @($Row.Devices | Select-Object -First 1) }
+    $d = if ($dev.Count) { $dev[0] } else { $null }
+    $out = [System.Collections.Generic.List[string]]::new()
+    $causes = [System.Collections.Generic.List[string]]::new()
+    $vp = [string]$Row.VidPid
+    Set-Busy "Checking $($Row.Name)..."
+    try {
+        $out.Add("Controller: $($Row.Name)  ($vp)")
+        if ($d) { $out.Add("Device: $($d.InstanceId)  [$($d.Status)]") } else { $out.Add('Device: not connected') }
+        $out.Add("Joystick ID: $(if ($Row.Slot -gt 0) { $Row.Slot } else { 'none' })  -  $($Row.Status)")
+        $out.Add('')
+
+        # 1. DirectInput: the real "can games see it" test
+        $di = Get-DirectInputVidPids
+        if ($null -eq $di) {
+            $out.Add("[?] DirectInput check unavailable: $($script:DiApiError)")
+        } else {
+            $seen = @($di | Where-Object { $_ -eq $vp }).Count
+            $out.Add("DirectInput (games, joy.cpl) sees $(@($di).Count) controller(s): $((@($di | Select-Object -Unique)) -join ', ')")
+            if ($seen -gt 0) { $out.Add("[OK] DirectInput sees this controller.") }
+            else { $out.Add("[PROBLEM] DirectInput does NOT see this controller."); $causes.Add('DirectInput cannot use the controller (see the checks below).') }
+        }
+        $out.Add('')
+
+        if ($d -and $d.Status -eq 'Enabled' -and $script:DiApiOk -and $d.InstanceId -match '^HID\\') {
+            # 2. Can the HID device be opened the way DirectInput opens it?
+            $path = Get-HidInterfacePath $d.InstanceId
+            $q = [DiProbe]::TryOpen($path, $false)
+            $rw = [DiProbe]::TryOpen($path, $true)
+            $out.Add("Open test: query=$q, read/write=$rw  (0 = fine)")
+            if ($q -ne 0) { $out.Add("[?] Couldn't open the device path at all (error $q).") }
+            elseif ($rw -eq 32) { $out.Add('[PROBLEM] Another program has the controller open exclusively (sharing violation).'); $causes.Add('Another program holds the controller exclusively. Close the VPC Configuration tool, JoyToKey, Steam, Joystick Gremlin and similar tools, then click Reconnect controllers.') }
+            elseif ($rw -eq 5) { $out.Add('[PROBLEM] Access denied when opening the controller. Something hides or blocks it (HidHide, HidGuardian or a filter driver).'); $causes.Add('The controller is blocked from normal programs (access denied).') }
+            elseif ($rw -ne 0) { $out.Add("[?] Read/write open failed with error $rw.") }
+            else { $out.Add('[OK] The controller can be opened normally.') }
+            $out.Add('')
+        }
+
+        # 3. HidHide / HidGuardian
+        $hh = 'HKLM:\SYSTEM\CurrentControlSet\Services\HidHide'
+        if (Test-Path -LiteralPath $hh) {
+            $active = $null
+            try { $active = (Get-ItemProperty -LiteralPath "$hh\Parameters" -Name 'Active' -ErrorAction Stop).Active } catch { }
+            $black = @(Get-RegMultiString "$hh\Parameters" 'BlacklistedDeviceInstancePaths')
+            $hit = @($black | Where-Object { $_ -and $_ -match [regex]::Escape($vp) })
+            $out.Add("HidHide is installed (hiding $(if ($active -eq 1) { 'ON' } elseif ($active -eq 0) { 'OFF' } else { 'state unknown' }), $($black.Count) device(s) on its hide list).")
+            if ($hit.Count -gt 0) {
+                $out.Add("[PROBLEM] This controller is on HidHide's hide list: $($hit -join '; ')")
+                if ($active -ne 0) { $causes.Add('HidHide is hiding this controller. Open HidHide Configuration Client and untick it on the Devices tab, or untick "Enable device hiding".') }
+            } else { $out.Add('[OK] Not on the HidHide hide list.') }
+            $out.Add('')
+        }
+        if (Test-Path -LiteralPath 'HKLM:\SYSTEM\CurrentControlSet\Services\HidGuardian') {
+            $out.Add('[!] HidGuardian (old ViGEm hider) is installed. It can hide controllers from games; uninstall it if you no longer use it.')
+            $causes.Add('HidGuardian is installed and may be hiding the controller.')
+            $out.Add('')
+        }
+
+        # 4. Filter drivers on the device, its parent and the HID class
+        if ($d) {
+            $ids = @([string]$d.InstanceId)
+            try { $par = (Get-PnpDeviceProperty -InstanceId $d.InstanceId -KeyName 'DEVPKEY_Device_Parent' -ErrorAction Stop).Data; if ($par) { $ids += [string]$par } } catch { }
+            foreach ($id in $ids) {
+                foreach ($k in @('DEVPKEY_Device_UpperFilters', 'DEVPKEY_Device_LowerFilters', 'DEVPKEY_Device_Service')) {
+                    try {
+                        $v = @((Get-PnpDeviceProperty -InstanceId $id -KeyName $k -ErrorAction Stop).Data | Where-Object { $_ })
+                        if ($v.Count) { $out.Add("$($k -replace 'DEVPKEY_Device_', '') on $id : $($v -join ', ')") }
+                    } catch { }
+                }
+            }
+        }
+        $cls = 'HKLM:\SYSTEM\CurrentControlSet\Control\Class\{745a17a0-74d3-11d0-b6fe-00a0c90f57da}'
+        foreach ($n in @('UpperFilters', 'LowerFilters')) {
+            $v = @(Get-RegMultiString $cls $n | Where-Object { $_ })
+            if ($v.Count) {
+                $out.Add("HID class $n : $($v -join ', ')")
+                if ($v -match 'HidHide|HidGuardian|vjoy') { $causes.Add("A HID class filter ($($v -join ', ')) is installed and can hide controllers.") }
+            }
+        }
+        $out.Add('')
+
+        # 5. Programs known to grab or hide controllers
+        $known = 'JoyToKey|VPC|VirpilConfigurator|joystick.?gremlin|Gremlin|steam|HidHide|DS4Windows|x360ce|vJoy|UCR|FreePIE|SimHub|TARGET|LGHUB|vpcSoftware'
+        $procs = @(Get-Process -ErrorAction SilentlyContinue | Where-Object { $_.ProcessName -match $known } | ForEach-Object { $_.ProcessName } | Select-Object -Unique)
+        if ($procs.Count) { $out.Add("Running programs that can hold or hide controllers: $($procs -join ', ')") }
+        $out.Add('')
+
+        # 6. DirectInput's per-model settings
+        foreach ($loc in @("HKCU:\$($script:JoyPropsBase)\Joystick\OEM\$vp", "HKLM:\$($script:JoyPropsBase)\Joystick\OEM\$vp", "HKCU:\$($script:JoyPropsBase)\DirectInput\$vp")) {
+            if (-not (Test-Path -LiteralPath $loc)) { continue }
+            $p = Get-ItemProperty -LiteralPath $loc
+            $vals = @($p.PSObject.Properties | Where-Object { $_.Name -notmatch '^PS' } | ForEach-Object {
+                $val = if ($_.Value -is [byte[]]) { ($_.Value | ForEach-Object { $_.ToString('X2') }) -join ' ' } else { [string]$_.Value }
+                "$($_.Name)=$val"
+            })
+            $subs = @(Get-ChildItem -LiteralPath $loc -ErrorAction SilentlyContinue | ForEach-Object { $_.PSChildName })
+            $out.Add("$($loc -replace 'System\\CurrentControlSet\\Control\\MediaProperties\\PrivateProperties', '...'): $($vals -join '; ')$(if ($subs.Count) { "  [subkeys: $($subs -join ', ')]" })")
+        }
+    } finally { Clear-Busy 'Check finished.' }
+
+    $summary = if ($causes.Count) { "Likely cause:`n- $($causes -join "`n- ")" }
+               elseif ($null -ne $di -and @($di | Where-Object { $_ -eq $vp }).Count -gt 0) { 'Games can see this controller through DirectInput. If joy.cpl still lacks it, open Game Controllers once so Windows assigns an ID, then click Refresh.' }
+               else { "No known blocker was found. Try Reset cache for this controller, then Rebuild all IDs. If it still fails, copy this report and share it." }
+    Write-Log "Diagnosis for $($Row.Name): $($summary -replace "`n", ' ')"
+    $out.Insert(0, '')
+    $out.Insert(0, $summary)
+    Show-DiagnosisWindow "Why can't games see $($Row.Name)?" ($out -join "`r`n")
+}
+
+function Show-DiagnosisWindow([string]$Title, [string]$Text) {
+    $f = New-Object System.Windows.Forms.Form
+    $f.Text = $Title; $f.Size = UiSz 860 560; $f.StartPosition = 'CenterParent'; $f.Font = $script:UI.Font
+    $f.MinimizeBox = $false; $f.ShowInTaskbar = $false
+    $tb = New-Object System.Windows.Forms.TextBox
+    $tb.Multiline = $true; $tb.ReadOnly = $true; $tb.ScrollBars = 'Both'; $tb.WordWrap = $true
+    $tb.Font = New-Object System.Drawing.Font('Consolas', 9); $tb.BackColor = [System.Drawing.Color]::White
+    $tb.Location = UiPt 12 12; $tb.Size = UiSz 820 450; $tb.Anchor = 'Top,Bottom,Left,Right'; $tb.Text = $Text
+    $copy = New-UiButton 'Copy report' 616 472 110 30 'Bottom,Right'
+    $copy.Add_Click({ [System.Windows.Forms.Clipboard]::SetText($this.FindForm().Controls[0].Text) })
+    $close = New-UiButton 'Close' 732 472 100 30 'Bottom,Right' $true
+    $close.DialogResult = [System.Windows.Forms.DialogResult]::OK
+    $f.AcceptButton = $close; $f.CancelButton = $close
+    $f.Controls.AddRange(@($tb, $copy, $close))
+    [void]$f.ShowDialog($script:UI.Form)
+    $f.Dispose()
+}
+
 # ---------- Joystick IDs tab ----------
 function Fill-JoyIdList {
     $ui = $script:UI
@@ -5794,6 +6055,7 @@ function Fill-JoyIdList {
                 'OK'        { $it.SubItems[1].ForeColor = $script:Theme.Ok }
                 'Broken'    { $it.SubItems[1].ForeColor = $script:Theme.Bad }
                 'Missing'   { $it.SubItems[1].ForeColor = $script:Theme.Bad }
+                'NoIdOk'    { $it.SubItems[1].ForeColor = $script:Theme.Ok }
                 'Duplicate' { $it.SubItems[1].ForeColor = $script:Theme.Warn }
                 'Stale'     { $it.SubItems[1].ForeColor = $script:Theme.Warn }
                 default     { $it.SubItems[1].ForeColor = $script:Theme.Muted }
@@ -5808,13 +6070,17 @@ function Fill-JoyIdList {
     $res = @($rows | Where-Object { $_.Kind -eq 'Reserved' })
     $lines = @()
     if (-not $script:JoyIdApiOk) { $lines += "Windows' joystick check couldn't be loaded, so IDs are listed without testing them." }
-    if ($bad.Count -gt 0) { $lines += "$($bad.Count) controller(s) can't be seen by games: $((@($bad | ForEach-Object { $_.Name }) | Select-Object -Unique) -join ', '). Click Fix problems." }
+    $badNames = (@($bad | ForEach-Object { $_.Name }) | Select-Object -Unique) -join ', '
+    if (@($bad | Where-Object { $_.Kind -eq 'Broken' }).Count -gt 0) { $lines += "Controller(s) with a broken ID: $badNames. Click Fix problems." }
+    elseif ($bad.Count -gt 0) { $lines += "Games can't see: $badNames. Fix problems already can't help here: select it and click Diagnose to find what is blocking it." }
+    $noid = @($rows | Where-Object { $_.Kind -eq 'NoIdOk' })
+    if ($noid.Count -gt 0) { $lines += "$((@($noid | ForEach-Object { $_.Name })) -join ', ') can be seen by games but has no joy.cpl ID yet. Opening Game Controllers usually assigns one." }
     if ($warn.Count -gt 0) { $lines += "$($warn.Count) leftover ID(s) for controllers that aren't connected or are listed twice. Fix problems clears them." }
     if ($res.Count -gt 0) { $lines += "$($res.Count) ID(s) belong to controllers a profile has disabled, so they can't be tested now. Activate the profile that uses them to check them." }
     if ($lines.Count -eq 0) { $lines += 'No problems found. Every connected controller has a working ID.' }
     $ui.IdProblems.Text = $lines -join "`n"
     $ui.IdProblems.ForeColor = if ($bad.Count -gt 0) { $script:Theme.Bad } elseif ($warn.Count -gt 0) { $script:Theme.Warn } else { $script:Theme.Ok }
-    $ui.BtnIdFix.Enabled = ($bad.Count + $warn.Count) -gt 0
+    $ui.BtnIdFix.Enabled = (@($bad | Where-Object { $_.Kind -eq 'Broken' }).Count + $warn.Count) -gt 0
     Update-JoyIdButtons
 }
 
@@ -5832,6 +6098,7 @@ function Update-JoyIdButtons {
     $ui.IdMoveTo.Enabled = [bool]$hasEntry
     $ui.BtnIdClear.Enabled = [bool]$hasEntry
     $ui.BtnIdReset.Enabled = [bool]($r -and $r.VidPid)
+    $ui.BtnIdDiag.Enabled = [bool]($r -and $r.VidPid)
 }
 
 # Re-reads devices, then the table (the table alone is cheap; a full rescan catches plug/unplug changes)
@@ -6810,6 +7077,7 @@ function Initialize-ManagerWindow {
     $ui.BtnIdMove = New-UiButton 'Move / swap' 322 $y1 110 30 'Bottom,Left'
     $ui.BtnIdClear = New-UiButton 'Clear ID' 438 $y1 100 30 'Bottom,Left'
     $ui.BtnIdReset = New-UiButton 'Reset cache for this controller' 544 $y1 220 30 'Bottom,Left'
+    $ui.BtnIdDiag = New-UiButton 'Diagnose' 770 $y1 100 30 'Bottom,Left'
     $ui.BtnIdFix = New-UiButton 'Fix problems' ($W - 152) $y1 140 30 'Bottom,Right' $true
 
     $y2 = $H - 108
@@ -6823,7 +7091,7 @@ function Initialize-ManagerWindow {
 
     $ui.IdTips = New-UiLabel "Tips: activate the profile that uses a controller before fixing it (disabled controllers can't be tested). IDs are stored per controller model, so two identical controllers can't be told apart. Moving IDs can change which controller a game treats as joystick 1, so check your bindings afterwards." 12 ($H - 64) ($W - 24) 54 'Bottom,Left,Right'
     $ui.IdTips.ForeColor = $script:Theme.Muted
-    $cIds.Controls.AddRange(@($ih, $ui.IdList, $ui.IdProblems, $ui.IdShowEmpty, $ui.IdUserNote, $ui.BtnIdRefresh, $lmv, $ui.IdMoveTo, $ui.BtnIdMove, $ui.BtnIdClear, $ui.BtnIdReset, $ui.BtnIdFix, $lr, $ui.BtnIdReconnect, $ui.BtnIdRebuild, $ui.BtnIdGhosts, $ui.BtnIdRestore, $ui.BtnIdBackups, $ui.BtnIdJoyCpl, $ui.IdTips))
+    $cIds.Controls.AddRange(@($ih, $ui.IdList, $ui.IdProblems, $ui.IdShowEmpty, $ui.IdUserNote, $ui.BtnIdRefresh, $lmv, $ui.IdMoveTo, $ui.BtnIdMove, $ui.BtnIdClear, $ui.BtnIdReset, $ui.BtnIdDiag, $ui.BtnIdFix, $lr, $ui.BtnIdReconnect, $ui.BtnIdRebuild, $ui.BtnIdGhosts, $ui.BtnIdRestore, $ui.BtnIdBackups, $ui.BtnIdJoyCpl, $ui.IdTips))
     $ui.IdList.Size = UiSz ($W - 24) ($H - 260 - 48 - 8)
 
     # Dock every canvas into its page now that all controls are placed
@@ -7051,6 +7319,11 @@ function Register-ManagerEvents {
         if ($r -and $r.VidPid) { Invoke-JoyIdAction { Reset-DirectInputCache @($r.VidPid) } }
     })
     $ui.BtnIdFix.Add_Click({ Invoke-JoyIdAction { Invoke-JoyIdFix } })
+    $ui.BtnIdDiag.Add_Click({
+        $r = Get-SelectedJoyIdRow
+        if ($r -and $r.VidPid) { try { Invoke-ControllerDiagnosis $r } catch { Write-Log "Diagnose failed: $($_.Exception.Message)"; [void][System.Windows.Forms.MessageBox]::Show("Diagnose failed: $($_.Exception.Message)", $script:AppName) } }
+    })
+    $ui.IdList.Add_DoubleClick({ $script:UI.BtnIdDiag.PerformClick() })
     $ui.BtnIdReconnect.Add_Click({
         $devs = @(Get-PresentGameControllers -EnabledOnly)
         if ($devs.Count -eq 0) { [void][System.Windows.Forms.MessageBox]::Show('No enabled game controllers found.', $script:AppName); return }
