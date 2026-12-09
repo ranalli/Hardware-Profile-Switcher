@@ -36,7 +36,7 @@
 #>
 
 # Bump this before publishing a new release: running copies compare it with the published script to detect updates.
-$script:AppVersion  = '6.5.4'
+$script:AppVersion  = '6.6.0'
 $script:AppName     = 'Controller Profile Monitor'
 # Published copy of this script, used by Check for Updates (and as the install source when run via irm | iex).
 $script:RepoScriptUrl = 'https://raw.githubusercontent.com/ranalli/Hardware-Profile-Switcher/refs/heads/main/ControllerProfileMonitor.ps1'
@@ -2653,6 +2653,7 @@ $script:AppSettings = [pscustomobject]@{
     AutoUpdate        = $false
     LogLevel          = 'Info'
     ShowNotifications = $true
+    AutoFixInterfaces = $true
 }
 
 # ---------- Profile model ----------
@@ -2829,6 +2830,7 @@ function Load-Config {
                 if ($null -ne $raw.Settings.AutoCheckUpdates) { $script:AppSettings.AutoCheckUpdates = [bool]$raw.Settings.AutoCheckUpdates }
                 if ($null -ne $raw.Settings.AutoUpdate) { $script:AppSettings.AutoUpdate = [bool]$raw.Settings.AutoUpdate }
                 if ($null -ne $raw.Settings.ShowNotifications) { $script:AppSettings.ShowNotifications = [bool]$raw.Settings.ShowNotifications }
+                if ($null -ne $raw.Settings.AutoFixInterfaces) { $script:AppSettings.AutoFixInterfaces = [bool]$raw.Settings.AutoFixInterfaces }
                 if ($raw.Settings.LogLevel) {
                     $lv = $script:LogLevels | Where-Object { $_ -ieq [string]$raw.Settings.LogLevel } | Select-Object -First 1
                     if ($lv) { $script:AppSettings.LogLevel = [string]$lv }
@@ -4627,6 +4629,80 @@ function Remove-DiGuidRecords([string]$VidPid, [string]$Guid) {
     return $n
 }
 
+# ---------- Multi-interface controllers: make DirectInput register the joystick interface, not a sibling ----------
+# Some devices (dashes, button boxes) expose a joystick interface (MI_00) plus a vendor interface (MI_01) under the same
+# VID/PID. DirectInput keeps one record per model; if it registers the vendor interface, games never see the joystick.
+
+# Other present HID interfaces that share this joystick's VID/PID (the joystick itself excluded)
+function Get-SiblingInterfaces([string]$JoyId) {
+    if ($JoyId -notmatch 'VID_[0-9A-F]{4}&PID_[0-9A-F]{4}') { return @() }
+    $vp = $Matches[0].ToUpperInvariant()
+    return @(Get-PnpDevice -PresentOnly -ErrorAction SilentlyContinue | Where-Object {
+        $_.InstanceId -like 'HID\*' -and $_.InstanceId.ToUpperInvariant().Contains($vp) -and $_.InstanceId -ne $JoyId
+    })
+}
+
+# True when DirectInput's record for this model lists another interface but not this joystick
+function Test-WrongDiInterface([string]$JoyId) {
+    if ($JoyId -notmatch 'VID_[0-9A-F]{4}&PID_[0-9A-F]{4}') { return $false }
+    $vp = $Matches[0].ToUpperInvariant()
+    $regTails = @(Get-DiModelRecords $vp | Where-Object { $_.Where -eq 'DeviceInstances' } | ForEach-Object { ([string]$_.Name).ToUpperInvariant() })
+    if ($regTails.Count -eq 0) { return $false }
+    $myTail = ($JoyId -split '\\')[-1].ToUpperInvariant()
+    if ($regTails -contains $myTail) { return $false }
+    $sib = @(Get-SiblingInterfaces $JoyId | Where-Object { $regTails -contains (($_.InstanceId -split '\\')[-1].ToUpperInvariant()) })
+    return ($sib.Count -gt 0)
+}
+
+# Switches the sibling interfaces off, re-registers the joystick, then switches them back on. Returns $true if games see it.
+function Invoke-JoystickReRegister([string]$JoyId, [string]$Name = '') {
+    if ($JoyId -notmatch 'VID_[0-9A-F]{4}&PID_[0-9A-F]{4}') { return $false }
+    $vp = $Matches[0].ToUpperInvariant()
+    if (-not $Name) { $Name = $vp }
+    $sibs = @(Get-SiblingInterfaces $JoyId | Where-Object { $_.Status -eq 'OK' })
+    if ($sibs.Count -eq 0) { Write-Log "Re-register $($Name): no other active interface found." 'Debug'; return $false }
+    [void](Backup-JoyRegistry 'reregister' @($vp))
+    $myTail = ($JoyId -split '\\')[-1].ToUpperInvariant()
+    # Forget the sibling interfaces in DirectInput's record for this model
+    $k = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey("$($script:JoyPropsBase)\DirectInput\$vp\DeviceInstances", $true)
+    if ($k) {
+        try { foreach ($n in $k.GetValueNames()) { if ($n.ToUpperInvariant() -ne $myTail) { $k.DeleteValue($n, $false) } } } finally { $k.Close() }
+    }
+    Write-Log "Re-registering $Name's joystick: switching off $($sibs.Count) other interface(s) briefly ($(@($sibs | ForEach-Object { $_.InstanceId }) -join ', '))."
+    $seen = $false
+    try {
+        foreach ($s in $sibs) { Disable-PnpDevice -InstanceId $s.InstanceId -Confirm:$false -ErrorAction SilentlyContinue }
+        Disable-PnpDevice -InstanceId $JoyId -Confirm:$false -ErrorAction SilentlyContinue
+        Start-Sleep -Milliseconds 600
+        Enable-PnpDevice -InstanceId $JoyId -Confirm:$false -ErrorAction SilentlyContinue
+        $until = [DateTime]::UtcNow.AddMilliseconds(2000)
+        while ([DateTime]::UtcNow -lt $until) { [System.Windows.Forms.Application]::DoEvents(); Start-Sleep -Milliseconds 25 }
+        [void](Invoke-DiHelper 'notify')
+        $di = Get-DirectInputVidPids -Fresh
+        $seen = ($null -ne $di -and @($di | Where-Object { $_ -eq $vp }).Count -gt 0)
+    } finally {
+        foreach ($s in $sibs) { Enable-PnpDevice -InstanceId $s.InstanceId -Confirm:$false -ErrorAction SilentlyContinue }
+    }
+    Start-Sleep -Milliseconds 1500
+    $di2 = Get-DirectInputVidPids -Fresh
+    $after = ($null -ne $di2 -and @($di2 | Where-Object { $_ -eq $vp }).Count -gt 0)
+    Write-Log "Re-register $($Name): games see it $(if ($after) { 'YES' } else { 'NO' }) (with other interfaces off: $(if ($seen) { 'yes' } else { 'no' }))."
+    return $after
+}
+
+# Called when a profile activates: re-registers any of its controllers whose sibling interface took DirectInput's record
+function Repair-ProfileJoystickInterfaces($Prof) {
+    if (-not $Prof -or -not $script:AppSettings.AutoFixInterfaces) { return }
+    foreach ($id in @($Prof.DeviceIds | Where-Object { $_ })) {
+        try {
+            if (Test-WrongDiInterface $id) {
+                Write-Log "Profile '$($Prof.Name)': $id is hidden by another interface of the same device; re-registering it."
+                [void](Invoke-JoystickReRegister $id)
+            }
+        } catch { Write-Log "Interface check for $id failed: $($_.Exception.Message)" 'Debug' }
+    }
+}
+
 function Backup-DeviceJoyIds([string]$Reason, [string[]]$InstanceIds) {
     $vps = @($InstanceIds | Where-Object { $_ -match 'VID_[0-9A-F]{4}&PID_[0-9A-F]{4}' } | ForEach-Object { [regex]::Match($_, 'VID_[0-9A-F]{4}&PID_[0-9A-F]{4}').Value.ToUpperInvariant() } | Select-Object -Unique)
     if ($vps.Count) { [void](Backup-JoyRegistry $Reason $vps) }
@@ -4996,6 +5072,8 @@ function Invoke-JoyIdFix {
     $guidFixes = @($guidFixes | Sort-Object VidPid, Guid -Unique)
     $alignment = @(Get-JoyTableAlignment (Get-DirectInputVidPids))
     $needSync = (@($alignment | Where-Object { -not $_.Aligned -and $_.Slot -ge 1 }).Count -gt 0)
+    $ifaceFix = @()
+    foreach ($r in $missing) { foreach ($d in @($r.Devices | Where-Object { $_.Status -eq 'Enabled' })) { if (Test-WrongDiInterface ([string]$d.InstanceId)) { $ifaceFix += $d } } }
     $apps = @(Get-ControllerGrabberProcesses)
     if ($clear.Count -eq 0 -and $missing.Count -eq 0 -and $clashes.Count -eq 0 -and -not $needSync) {
         $msg = 'No problems found.'
@@ -5011,6 +5089,7 @@ function Invoke-JoyIdFix {
     if ($needSync) {
         foreach ($al in @($alignment | Where-Object { -not $_.Aligned -and $_.Slot -ge 1 })) { $plan += "Put $($al.Device.ActualProductName) in ID table slot $($al.Slot) to match its saved ID (now: $(if ($al.SlotOwner) { $al.SlotOwner } else { 'empty' }))" }
     }
+    foreach ($d in $ifaceFix) { $plan += "Re-register $($d.ActualProductName)'s joystick: its other interface is switched off briefly so Windows registers the joystick, then back on" }
     foreach ($gf in $guidFixes) { $plan += "Remove the GUID $($gf.Guid) that $($gf.VidPid) shares with another controller (Windows creates a new one)" }
     # Free saved IDs: not used by any other connected controller (enabled or disabled) or by another model's table slot
     $newIds = @{}
@@ -5054,7 +5133,11 @@ function Invoke-JoyIdFix {
                 } catch { Write-Log "Joystick IDs: couldn't set the saved ID of $($inst): $($_.Exception.Message)" }
             }
             Write-Log "Joystick IDs: fix closed $($apps.Count) program(s), cleared $($clear.Count) ID(s) and reconnects $($reconnect.Count) controller(s)."
-            Invoke-ControllerReconnect $reconnect 1500 'Re-registering controllers'
+            Invoke-ControllerReconnect @($reconnect | Where-Object { $ifaceFix.InstanceId -notcontains $_.InstanceId }) 1500 'Re-registering controllers'
+            foreach ($d in $ifaceFix) {
+                Set-Busy "Re-registering $($d.ActualProductName)..."
+                try { [void](Invoke-JoystickReRegister ([string]$d.InstanceId) ([string]$d.ActualProductName)) } finally { Clear-Busy }
+            }
         } finally {
             # Relaunch the profile's companion apps even if the repair failed part-way
             if ($apps.Count) { $state.Reopened = @(Restore-ControllerGrabbers $apps) }
@@ -5631,6 +5714,9 @@ function Apply-ProfileState([string]$TargetProfileName, [bool]$ForceReapply = $f
     # Performance options (power plan, USB suspend, mouse, DNS, closing apps)
     if ($nextProfile) { Apply-PerfForProfile $nextProfile }
 
+    # Controllers hidden by a second interface of the same device (e.g. a dash's LED interface): re-register the joystick
+    if ($nextProfile) { Repair-ProfileJoystickInterfaces $nextProfile }
+
     # Launch secondary apps for the newly activated profile
     if ($nextProfile) {
         Start-SecondaryAppsForProfile $nextProfile
@@ -5665,7 +5751,7 @@ function Show-SettingsDialog {
     $dlg.StartPosition = 'CenterScreen'
     $dlg.TopMost = $true
     try { $dlg.Icon = $script:Tray.Icon } catch { }
-    $dlg.ClientSize = New-Object System.Drawing.Size(390, 350)
+    $dlg.ClientSize = New-Object System.Drawing.Size(390, 376)
 
     $chkStartup = New-Object System.Windows.Forms.CheckBox
     $chkStartup.Text = 'Launch at Startup'
@@ -5705,18 +5791,24 @@ function Show-SettingsDialog {
     $chkNotify.Location = New-Object System.Drawing.Point(16, 144)
     $chkNotify.Checked = [bool]$script:AppSettings.ShowNotifications
 
+    $chkIface = New-Object System.Windows.Forms.CheckBox
+    $chkIface.Text = 'Fix joysticks hidden by a second interface on activation'
+    $chkIface.AutoSize = $true
+    $chkIface.Location = New-Object System.Drawing.Point(16, 170)
+    $chkIface.Checked = [bool]$script:AppSettings.AutoFixInterfaces
+
     $lblLog = New-Object System.Windows.Forms.Label
     $lblLog.Text = 'Logging:'
     $lblLog.AutoSize = $false
     $lblLog.TextAlign = 'MiddleLeft'
     $lblLog.Size = New-Object System.Drawing.Size(60, 24)
-    $lblLog.Location = New-Object System.Drawing.Point(16, 182)
+    $lblLog.Location = New-Object System.Drawing.Point(16, 208)
 
     $cmbLog = New-Object System.Windows.Forms.ComboBox
     $cmbLog.DropDownStyle = 'DropDownList'
     [void]$cmbLog.Items.AddRange(@('Disabled', 'Info', 'Debug'))
     $cmbLog.Size = New-Object System.Drawing.Size(120, 24)
-    $cmbLog.Location = New-Object System.Drawing.Point(80, 182)
+    $cmbLog.Location = New-Object System.Drawing.Point(80, 208)
     $idx = $cmbLog.Items.IndexOf([string]$script:AppSettings.LogLevel)
     $cmbLog.SelectedIndex = $(if ($idx -ge 0) { $idx } else { 1 })
 
@@ -5725,21 +5817,21 @@ function Show-SettingsDialog {
     $lblLogHelp.ForeColor = [System.Drawing.SystemColors]::GrayText
     $lblLogHelp.AutoSize = $false
     $lblLogHelp.Size = New-Object System.Drawing.Size(358, 76)
-    $lblLogHelp.Location = New-Object System.Drawing.Point(16, 214)
+    $lblLogHelp.Location = New-Object System.Drawing.Point(16, 240)
 
     $btnFolder = New-Object System.Windows.Forms.Button
     $btnFolder.Text = 'Open config and logs folder'
     $btnFolder.Size = New-Object System.Drawing.Size(200, 28)
-    $btnFolder.Location = New-Object System.Drawing.Point(16, 306)
+    $btnFolder.Location = New-Object System.Drawing.Point(16, 332)
 
     $btnClose = New-Object System.Windows.Forms.Button
     $btnClose.Text = 'Close'
     $btnClose.Size = New-Object System.Drawing.Size(90, 28)
-    $btnClose.Location = New-Object System.Drawing.Point(284, 306)
+    $btnClose.Location = New-Object System.Drawing.Point(284, 332)
     $btnClose.DialogResult = [System.Windows.Forms.DialogResult]::Cancel
     $dlg.CancelButton = $btnClose
 
-    $dlg.Controls.AddRange(@($chkStartup, $chkAuto, $chkAutoInst, $btnUpdate, $lblVer, $chkNotify, $lblLog, $cmbLog, $lblLogHelp, $btnFolder, $btnClose))
+    $dlg.Controls.AddRange(@($chkStartup, $chkAuto, $chkAutoInst, $btnUpdate, $lblVer, $chkNotify, $chkIface, $lblLog, $cmbLog, $lblLogHelp, $btnFolder, $btnClose))
 
     $chkStartup.Add_Click({
         try { Set-Startup $chkStartup.Checked }
@@ -5761,6 +5853,11 @@ function Show-SettingsDialog {
         $script:AppSettings.AutoUpdate = $chkAutoInst.Checked
         Save-Config
         Write-Log "Setting changed: install updates automatically = $($chkAutoInst.Checked)"
+    })
+    $chkIface.Add_Click({
+        $script:AppSettings.AutoFixInterfaces = $chkIface.Checked
+        Save-Config
+        Write-Log "Setting changed: fix joysticks hidden by a second interface = $($chkIface.Checked)"
     })
     $chkNotify.Add_Click({
         $script:AppSettings.ShowNotifications = $chkNotify.Checked
@@ -8749,6 +8846,25 @@ function Register-ManagerEvents {
         if ($r -and $r.VidPid) { try { Invoke-ControllerDiagnosis $r } catch { Write-Log "Diagnose failed: $($_.Exception.Message)"; [void][System.Windows.Forms.MessageBox]::Show("Diagnose failed: $($_.Exception.Message)", $script:AppName) } }
     })
     $ui.IdList.Add_DoubleClick({ $script:UI.BtnIdDiag.PerformClick() })
+    $idMenu = New-Object System.Windows.Forms.ContextMenuStrip
+    $miRereg = $idMenu.Items.Add('Re-register joystick (switch its other interfaces off briefly)')
+    $miDiag = $idMenu.Items.Add('Diagnose')
+    $miRereg.Add_Click({
+        $r = Get-SelectedJoyIdRow
+        $d = @($r.Devices | Where-Object { $_.Status -eq 'Enabled' } | Select-Object -First 1)
+        if ($d.Count -eq 0) { [void][System.Windows.Forms.MessageBox]::Show('Select an enabled controller first.', $script:AppName); return }
+        Invoke-JoyIdAction {
+            Invoke-WithPollerHeld {
+                Set-Busy "Re-registering $($d[0].ActualProductName)..."
+                $ok = $false
+                try { $ok = Invoke-JoystickReRegister ([string]$d[0].InstanceId) ([string]$d[0].ActualProductName) } finally { Clear-Busy }
+                $msg = if ($ok) { "$($d[0].ActualProductName) is now seen by games." } else { "$($d[0].ActualProductName) is still not seen by games (or it has no other interface to switch off). Run Diagnose for details." }
+                [void][System.Windows.Forms.MessageBox]::Show($msg, "$($script:AppName) - Re-register")
+            }
+        }
+    })
+    $miDiag.Add_Click({ $script:UI.BtnIdDiag.PerformClick() })
+    $ui.IdList.ContextMenuStrip = $idMenu
     $ui.BtnIdReconnect.Add_Click({
         $devs = @(Get-PresentGameControllers -EnabledOnly)
         if ($devs.Count -eq 0) { [void][System.Windows.Forms.MessageBox]::Show('No enabled game controllers found.', $script:AppName); return }
