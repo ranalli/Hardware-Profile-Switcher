@@ -36,7 +36,7 @@
 #>
 
 # Bump this before publishing a new release: running copies compare it with the published script to detect updates.
-$script:AppVersion  = '6.1.4'
+$script:AppVersion  = '6.1.5'
 $script:AppName     = 'Controller Profile Monitor'
 # Published copy of this script, used by Check for Updates (and as the install source when run via irm | iex).
 $script:RepoScriptUrl = 'https://raw.githubusercontent.com/ranalli/Hardware-Profile-Switcher/refs/heads/main/ControllerProfileMonitor.ps1'
@@ -1501,7 +1501,7 @@ public class JoyMonitor : NativeWindow
     {
         lock (events)
         {
-            events.Add(DateTime.Now.ToString("HH:mm:ss.fff") + "   " + d.Name + ":  " + text);
+            events.Add(d.Key + "\t" + DateTime.Now.ToString("HH:mm:ss.fff") + "   " + d.Name + ":  " + text);
             if (events.Count > 500) events.RemoveRange(0, events.Count - 500);
         }
     }
@@ -1540,6 +1540,8 @@ public class JoyMonitor : NativeWindow
 public class JoystickView : Control
 {
     public string DeviceKey;
+    public string[] DeviceKeys;   // when set: show every listed controller, stacked (compact layout)
+    public string Note;          // shown above the stacked controllers (e.g. which ones aren't connected)
     public string EmptyText = "Pick a controller above. If yours isn't listed, move a stick or press a button.";
     readonly Timer timer = new Timer();
     readonly List<PointF> trail1 = new List<PointF>();
@@ -1632,6 +1634,103 @@ public class JoystickView : Control
         }
     }
 
+    void DrawAxisRow(Graphics g, JoyAxis a, int x, int y, int labelW, int barW, bool compact, Font small, Brush ink, Brush muted,
+                     Brush track, Brush range, Brush fill, Pen center)
+    {
+        g.DrawString(a.Name, compact ? small : Font, ink, x, y + 2);
+        Rectangle bar = new Rectangle(x + labelW, y + 4, barW, compact ? 12 : 14);
+        g.FillRectangle(track, bar);
+        if (a.HasValue && a.Max > a.Min)
+        {
+            double span = a.Max - a.Min;
+            int rx1 = bar.X + (int)(bar.Width * (a.SeenMin - a.Min) / span);
+            int rx2 = bar.X + (int)(bar.Width * (a.SeenMax - a.Min) / span);
+            g.FillRectangle(range, rx1, bar.Y, Math.Max(1, rx2 - rx1), bar.Height);
+            int vx = bar.X + (int)(bar.Width * Norm(a));
+            g.FillRectangle(fill, bar.X, bar.Y + 3, Math.Max(1, vx - bar.X), bar.Height - 6);
+            g.FillRectangle(fill, vx - 2, bar.Y - 2, 4, bar.Height + 4);
+            int pct = (int)Math.Round(Norm(a) * 100);
+            string txt = compact
+                ? a.Value + " (" + pct + "%)   jitter " + a.Noise
+                : a.Value + "   (" + pct + "%)     seen " + a.SeenMin + " .. " + a.SeenMax + "     jitter " + a.Noise;
+            g.DrawString(txt, small, muted, bar.Right + 8, y + (compact ? 2 : 4));
+        }
+        else
+        {
+            g.DrawString("waiting for input...", small, muted, bar.Right + 8, y + (compact ? 2 : 4));
+        }
+        g.DrawLine(center, bar.X + bar.Width / 2, bar.Y - 2, bar.X + bar.Width / 2, bar.Bottom + 2);
+    }
+
+    // One controller in the stacked (all-controllers) layout; returns the next free y
+    int DrawSection(Graphics g, JoyDevice d, int x, int y, int width, Font small, Font bold, Brush ink, Brush muted)
+    {
+        g.DrawString(d.Name, bold, ink, x, y);
+        string info = (d.IsXInput ? "XInput slot " + (d.XIndex + 1) : "VID " + d.Vid.ToString("X4") + "  PID " + d.Pid.ToString("X4"))
+            + "   |   " + Math.Round(d.Hz) + " reports/s   |   " + d.Axes.Count + " axes, " + d.Buttons.Length + " buttons, " + d.Hats.Count + " hat(s)";
+        g.DrawString(info, small, muted, x, y + 20);
+        y += 42;
+
+        // Axes in two columns when there is room
+        int cols = width >= 900 ? 2 : 1;
+        int colW = (width - (cols - 1) * 24) / cols;
+        int labelW = 78, textW = 170;
+        int barW = Math.Max(80, colW - labelW - textW);
+        using (SolidBrush track = new SolidBrush(IdleFill))
+        using (SolidBrush range = new SolidBrush(Color.FromArgb(200, 222, 248)))
+        using (SolidBrush fill = new SolidBrush(Accent))
+        using (Pen center = new Pen(Color.FromArgb(160, 166, 176)))
+        {
+            for (int i = 0; i < d.Axes.Count; i++)
+            {
+                int cx = x + (i % cols) * (colW + 24);
+                int cy = y + (i / cols) * 22;
+                DrawAxisRow(g, d.Axes[i], cx, cy, labelW, barW, true, small, ink, muted, track, range, fill, center);
+            }
+        }
+        if (d.Axes.Count > 0) y += ((d.Axes.Count + cols - 1) / cols) * 22 + 6;
+
+        // Hats in a row
+        if (d.HatAngles.Length > 0)
+        {
+            for (int h = 0; h < d.HatAngles.Length; h++)
+            {
+                Rectangle hr = new Rectangle(x + h * 110, y + 16, 44, 44);
+                DrawHat(g, hr, d.HatAngles[h], d.IsXInput ? "D-pad" : "Hat " + (h + 1), small);
+            }
+            y += 84;
+        }
+
+        // Buttons
+        if (d.Buttons.Length > 0)
+        {
+            int cell = 30;
+            int bcols = Math.Max(1, width / cell);
+            StringFormat sf = new StringFormat();
+            sf.Alignment = StringAlignment.Center; sf.LineAlignment = StringAlignment.Center;
+            using (SolidBrush on = new SolidBrush(Accent))
+            using (SolidBrush tested = new SolidBrush(TestedFill))
+            using (SolidBrush idle = new SolidBrush(IdleFill))
+            using (Pen edge = new Pen(Color.FromArgb(200, 205, 212)))
+            {
+                for (int i = 0; i < d.Buttons.Length; i++)
+                {
+                    Rectangle r = new Rectangle(x + (i % bcols) * cell, y + (i / bcols) * cell, cell - 4, cell - 4);
+                    g.FillRectangle(d.Buttons[i] ? on : (d.Tested[i] ? tested : idle), r);
+                    g.DrawRectangle(edge, r);
+                    g.DrawString(d.ButtonNames[i], small, d.Buttons[i] ? Brushes.White : ink, r, sf);
+                }
+            }
+            sf.Dispose();
+            int done = 0;
+            foreach (bool t in d.Tested) { if (t) done++; }
+            y += ((d.Buttons.Length + bcols - 1) / bcols) * cell + 2;
+            g.DrawString(done + " of " + d.Buttons.Length + " buttons tested", small, muted, x, y);
+            y += 18;
+        }
+        return y;
+    }
+
     protected override void OnPaint(PaintEventArgs e)
     {
         Graphics g = e.Graphics;
@@ -1645,6 +1744,27 @@ public class JoystickView : Control
         using (SolidBrush muted = new SolidBrush(Muted))
         {
             int pad = 14;
+            if (DeviceKeys != null)
+            {
+                int my = pad;
+                if (!string.IsNullOrEmpty(Note)) { g.DrawString(Note, small, muted, pad, my); my += 22; }
+                int shown = 0;
+                using (Pen sep = new Pen(Color.FromArgb(225, 228, 233)))
+                {
+                    foreach (string k in DeviceKeys)
+                    {
+                        JoyDevice md = JoyMonitor.GetDevice(k);
+                        if (md == null) continue;
+                        if (shown > 0) { g.DrawLine(sep, pad, my, Width - pad, my); my += 12; }
+                        my = DrawSection(g, md, pad, my, Width - 2 * pad, small, bold, ink, muted) + 12;
+                        shown++;
+                    }
+                }
+                if (shown == 0) { g.DrawString("None of this profile's controllers are sending input right now.", Font, muted, pad, my); my += 30; }
+                int mneed = my + pad;
+                if (Math.Abs(Height - mneed) > 2) Height = mneed;
+                return;
+            }
             if (d == null)
             {
                 g.DrawString(EmptyText, Font, muted, pad, pad);
@@ -1689,26 +1809,7 @@ public class JoystickView : Control
             {
                 foreach (JoyAxis a in d.Axes)
                 {
-                    g.DrawString(a.Name, Font, ink, x0, ry + 2);
-                    Rectangle bar = new Rectangle(x0 + labelW, ry + 4, barW, 14);
-                    g.FillRectangle(track, bar);
-                    if (a.HasValue && a.Max > a.Min)
-                    {
-                        double span = a.Max - a.Min;
-                        int rx1 = bar.X + (int)(bar.Width * (a.SeenMin - a.Min) / span);
-                        int rx2 = bar.X + (int)(bar.Width * (a.SeenMax - a.Min) / span);
-                        g.FillRectangle(range, rx1, bar.Y, Math.Max(1, rx2 - rx1), bar.Height);
-                        int vx = bar.X + (int)(bar.Width * Norm(a));
-                        g.FillRectangle(fill, bar.X, bar.Y + 4, Math.Max(1, vx - bar.X), bar.Height - 8);
-                        g.FillRectangle(fill, vx - 2, bar.Y - 2, 4, bar.Height + 4);
-                        int pct = (int)Math.Round(Norm(a) * 100);
-                        g.DrawString(a.Value + "   (" + pct + "%)     seen " + a.SeenMin + " .. " + a.SeenMax + "     jitter " + a.Noise, small, muted, bar.Right + 10, ry + 4);
-                    }
-                    else
-                    {
-                        g.DrawString("waiting for input...", small, muted, bar.Right + 10, ry + 4);
-                    }
-                    g.DrawLine(center, bar.X + bar.Width / 2, bar.Y - 2, bar.X + bar.Width / 2, bar.Bottom + 2);
+                    DrawAxisRow(g, a, x0, ry, labelW, barW, false, small, ink, muted, track, range, fill, center);
                     ry += 28;
                 }
             }
@@ -5239,14 +5340,70 @@ function Get-JoyLabel($Dev) {
     return "$name$extra"
 }
 
+# The profile picked next to "Display all joystick axes enabled for this profile" (item 0 = whichever is active)
+function Get-JoyTargetProfile {
+    $ui = $script:UI
+    $i = $ui.JoyProfile.SelectedIndex
+    if ($i -le 0) { return $script:Profiles | Where-Object { $_.Name -eq $script:ActiveProfileName } | Select-Object -First 1 }
+    if ($i - 1 -lt $script:Profiles.Count) { return $script:Profiles[$i - 1] }
+    return $null
+}
+
+function Fill-JoyProfileCombo {
+    $ui = $script:UI
+    $prev = [string]$ui.JoyProfile.SelectedItem
+    $ui.JoySuppress = $true
+    try {
+        $ui.JoyProfile.Items.Clear()
+        [void]$ui.JoyProfile.Items.Add('(Active profile)')
+        foreach ($p in $script:Profiles) { [void]$ui.JoyProfile.Items.Add([string]$p.Name) }
+        $idx = if ($prev) { $ui.JoyProfile.Items.IndexOf($prev) } else { -1 }
+        $ui.JoyProfile.SelectedIndex = if ($idx -ge 0) { $idx } else { 0 }
+    } finally { $ui.JoySuppress = $false }
+}
+
 function Set-JoySelection {
     $ui = $script:UI
-    $i = $ui.JoyCombo.SelectedIndex
-    $key = if ($i -ge 0 -and $i -lt $ui.JoyComboKeys.Count) { [string]$ui.JoyComboKeys[$i] } else { '' }
-    $ui.JoyView.DeviceKey = $key
-    $dev = [JoyMonitor]::GetDevice($key)
-    $ui.BtnJoyRumble.Enabled = [bool]($dev -and $dev.IsXInput)
-    $ui.BtnJoyReset.Enabled = [bool]$dev
+    $ui.JoyLastActive = $script:ActiveProfileName
+    if ($ui.JoyAll.Checked) {
+        # Every controller of the chosen profile, in the profile's order
+        $ui.JoyCombo.Enabled = $false
+        $ui.JoyProfile.Enabled = $true
+        $prof = Get-JoyTargetProfile
+        $devs = @([JoyMonitor]::GetDevices())
+        $keys = @(); $missing = @()
+        if ($prof) {
+            foreach ($id in @($prof.DeviceIds)) {
+                $m = $devs | Where-Object { $_.InstanceId -and ([string]$_.InstanceId) -ieq [string]$id } | Select-Object -First 1
+                if ($m) { $keys += [string]$m.Key }
+                else {
+                    $c = @($script:DeviceCache) | Where-Object { $_ -and ([string]$_.InstanceId) -ieq [string]$id } | Select-Object -First 1
+                    $missing += $(if ($c) { [string]$c.ActualProductName } else { [string]$id })
+                }
+            }
+            $note = "Profile '$($prof.Name)': showing $($keys.Count) of $(@($prof.DeviceIds).Count) controller(s)."
+            if ($missing.Count -gt 0) { $note += "  Not sending input (unplugged or disabled): $($missing -join ', ')." }
+        } else {
+            $note = if ($ui.JoyProfile.SelectedIndex -le 0) { 'No profile is active right now. Pick a profile from the list, or activate one.' } else { 'Pick a profile.' }
+        }
+        $ui.JoyShownKeys = $keys
+        $ui.JoyView.Note = $note
+        $ui.JoyView.DeviceKeys = [string[]]$keys
+        $ui.BtnJoyRumble.Enabled = $false
+        $ui.BtnJoyReset.Enabled = ($keys.Count -gt 0)
+    } else {
+        $ui.JoyCombo.Enabled = $true
+        $ui.JoyProfile.Enabled = $false
+        $ui.JoyView.DeviceKeys = $null
+        $ui.JoyView.Note = $null
+        $i = $ui.JoyCombo.SelectedIndex
+        $key = if ($i -ge 0 -and $i -lt $ui.JoyComboKeys.Count) { [string]$ui.JoyComboKeys[$i] } else { '' }
+        $ui.JoyView.DeviceKey = $key
+        $ui.JoyShownKeys = @()
+        $dev = [JoyMonitor]::GetDevice($key)
+        $ui.BtnJoyRumble.Enabled = [bool]($dev -and $dev.IsXInput)
+        $ui.BtnJoyReset.Enabled = [bool]$dev
+    }
     $ui.JoyView.Invalidate()
 }
 
@@ -5296,6 +5453,7 @@ function Start-JoyTest {
     [PushToTalk]::KeyEventsEnabled = $ui.JoyKeys.Checked
     $ui.JoyView.StartView()
     $ui.JoyTimer.Start()
+    Fill-JoyProfileCombo
     Fill-JoyCombo
     Write-Log 'Controller test started.' 'Debug'
 }
@@ -5314,8 +5472,15 @@ function Update-JoyEvents {
     $ui = $script:UI
     if (-not $ui.JoyRunning) { return }
     if ([JoyMonitor]::Version -ne $ui.JoyVersion) { Fill-JoyCombo }
+    elseif ($ui.JoyAll.Checked -and $ui.JoyProfile.SelectedIndex -le 0 -and $ui.JoyLastActive -ne $script:ActiveProfileName) { Set-JoySelection }
     $lines = [System.Collections.Generic.List[string]]::new()
-    foreach ($l in [JoyMonitor]::DrainEvents()) { $lines.Add([string]$l) }
+    foreach ($raw in [JoyMonitor]::DrainEvents()) {
+        $tab = ([string]$raw).IndexOf("`t")
+        $key = if ($tab -gt 0) { ([string]$raw).Substring(0, $tab) } else { '' }
+        $text = if ($tab -gt 0) { ([string]$raw).Substring($tab + 1) } else { [string]$raw }
+        if ($ui.JoyAll.Checked -and $key -and ($ui.JoyShownKeys -notcontains $key)) { continue }
+        $lines.Add($text)
+    }
     $keys = [PushToTalk]::DrainKeyEvents()
     if ($ui.JoyKeys.Checked) {
         $stamp = Get-Date -Format 'HH:mm:ss.fff'
@@ -5346,6 +5511,7 @@ function Initialize-ManagerWindow {
     $ui.PlanCache = $null; $ui.TweaksLoaded = $false
     $ui.JoyRunning = $false; $ui.JoySuppress = $false; $ui.JoyVersion = -1; $ui.JoyWantInstance = $null
     $ui.JoyComboKeys = [System.Collections.ArrayList]::new()
+    $ui.JoyShownKeys = @(); $ui.JoyLastActive = $null
     $ui.SuppressTweak = $false; $ui.TweakBusy = $false; $ui.TweakDblClick = $false
 
     $W = 1104; $H = 616   # usable tab-page size at the default window size; anchors handle resizing
@@ -5560,20 +5726,24 @@ function Initialize-ManagerWindow {
     $ui.BtnJoyRumble = New-UiButton 'Rumble test' 704 10 106 30
     $ui.JoyKeys = New-Object System.Windows.Forms.CheckBox
     $ui.JoyKeys.Text = 'Also list keyboard and mouse keys'; $ui.JoyKeys.Location = UiPt 822 15; $ui.JoyKeys.Size = UiSz 270 22
-    $jh = New-UiLabel "Reads controllers directly, so it keeps working while a game has focus. Controllers disabled by the active profile won't appear. Xbox-style controllers also get a rumble test." 12 44 ($W - 24) 20 'Top,Left,Right'
+    $ui.JoyAll = New-Object System.Windows.Forms.CheckBox
+    $ui.JoyAll.Text = 'Display all joystick axes enabled for this profile:'; $ui.JoyAll.Location = UiPt 12 47; $ui.JoyAll.Size = UiSz 330 22
+    $ui.JoyProfile = New-Object System.Windows.Forms.ComboBox
+    $ui.JoyProfile.DropDownStyle = 'DropDownList'; $ui.JoyProfile.Location = UiPt 346 45; $ui.JoyProfile.Size = UiSz 260 24
+    $jh = New-UiLabel "Reads controllers directly, so it keeps working while a game has focus. Controllers disabled by the active profile won't appear. Xbox-style controllers also get a rumble test." 12 78 ($W - 24) 20 'Top,Left,Right'
     $jh.ForeColor = $script:Theme.Muted
     $evW = 340
     $ui.JoyPanel = New-Object System.Windows.Forms.Panel
-    $ui.JoyPanel.Location = UiPt 12 68; $ui.JoyPanel.Size = UiSz ($W - 36 - $evW) ($H - 80); $ui.JoyPanel.Anchor = 'Top,Bottom,Left,Right'
+    $ui.JoyPanel.Location = UiPt 12 102; $ui.JoyPanel.Size = UiSz ($W - 36 - $evW) ($H - 114); $ui.JoyPanel.Anchor = 'Top,Bottom,Left,Right'
     $ui.JoyPanel.AutoScroll = $true; $ui.JoyPanel.BorderStyle = 'FixedSingle'; $ui.JoyPanel.BackColor = [System.Drawing.Color]::White
-    $lje = New-UiLabel 'Input events (newest first)' ($W - 12 - $evW) 68 $evW 20 'Top,Right'
+    $lje = New-UiLabel 'Input events (newest first)' ($W - 12 - $evW) 102 $evW 20 'Top,Right'
     $lje.Font = $ui.FontBold
     $ui.JoyEvents = New-Object System.Windows.Forms.ListBox
-    $ui.JoyEvents.Location = UiPt ($W - 12 - $evW) 90; $ui.JoyEvents.Size = UiSz $evW ($H - 136); $ui.JoyEvents.Anchor = 'Top,Bottom,Right'
+    $ui.JoyEvents.Location = UiPt ($W - 12 - $evW) 124; $ui.JoyEvents.Size = UiSz $evW ($H - 170); $ui.JoyEvents.Anchor = 'Top,Bottom,Right'
     $ui.JoyEvents.IntegralHeight = $false; $ui.JoyEvents.HorizontalScrollbar = $true; $ui.JoyEvents.Font = $ui.FontSmall
     $ui.BtnJoyClear = New-UiButton 'Clear' ($W - 12 - $evW) ($H - 40) 90 30 'Bottom,Right'
     $ui.BtnJoyCopy = New-UiButton 'Copy events' ($W - 12 - $evW + 96) ($H - 40) 110 30 'Bottom,Right'
-    $cTest.Controls.AddRange(@($ui.JoyCombo, $ui.BtnJoyRefresh, $ui.BtnJoyReset, $ui.BtnJoyRumble, $ui.JoyKeys, $jh, $ui.JoyPanel, $lje, $ui.JoyEvents, $ui.BtnJoyClear, $ui.BtnJoyCopy))
+    $cTest.Controls.AddRange(@($ui.JoyCombo, $ui.BtnJoyRefresh, $ui.BtnJoyReset, $ui.BtnJoyRumble, $ui.JoyKeys, $ui.JoyAll, $ui.JoyProfile, $jh, $ui.JoyPanel, $lje, $ui.JoyEvents, $ui.BtnJoyClear, $ui.BtnJoyCopy))
     if ($script:JoyAvailable) {
         $ui.JoyView = New-Object JoystickView
         $ui.JoyView.Dock = 'Top'; $ui.JoyView.Height = 400; $ui.JoyView.Font = $ui.Font
@@ -5582,7 +5752,7 @@ function Initialize-ManagerWindow {
         $jerr = New-UiLabel "The controller test couldn't be loaded on this PC:`n$($script:JoyError)" 12 12 700 120
         $jerr.ForeColor = $script:Theme.Bad
         $ui.JoyPanel.Controls.Add($jerr)
-        foreach ($jc in @($ui.JoyCombo, $ui.BtnJoyRefresh, $ui.BtnJoyReset, $ui.BtnJoyRumble, $ui.JoyKeys)) { $jc.Enabled = $false }
+        foreach ($jc in @($ui.JoyCombo, $ui.BtnJoyRefresh, $ui.BtnJoyReset, $ui.BtnJoyRumble, $ui.JoyKeys, $ui.JoyAll, $ui.JoyProfile)) { $jc.Enabled = $false }
     }
     $ui.JoyTimer = New-Object System.Windows.Forms.Timer
     $ui.JoyTimer.Interval = 100
@@ -6130,7 +6300,21 @@ function Register-ManagerEvents {
         Stop-JoyTest
         Start-JoyTest
     })
-    $ui.BtnJoyReset.Add_Click({ [JoyMonitor]::ResetStats($script:UI.JoyView.DeviceKey); $script:UI.JoyView.Invalidate() })
+    $ui.BtnJoyReset.Add_Click({
+        if ($script:UI.JoyAll.Checked) { foreach ($k in @($script:UI.JoyShownKeys)) { [JoyMonitor]::ResetStats([string]$k) } }
+        else { [JoyMonitor]::ResetStats($script:UI.JoyView.DeviceKey) }
+        $script:UI.JoyView.Invalidate()
+    })
+    $ui.JoyAll.Add_Click({
+        if (-not $script:JoyAvailable) { return }
+        $script:UI.JoyEvents.Items.Clear()
+        Set-JoySelection
+        $script:UI.JoyPanel.AutoScrollPosition = UiPt 0 0
+    })
+    $ui.JoyProfile.Add_SelectedIndexChanged({
+        if ($script:UI.JoySuppress -or -not $script:JoyAvailable) { return }
+        if ($script:UI.JoyAll.Checked) { $script:UI.JoyEvents.Items.Clear(); Set-JoySelection }
+    })
     $ui.BtnJoyRumble.Add_Click({
         $dev = [JoyMonitor]::GetDevice($script:UI.JoyView.DeviceKey)
         if ($dev -and $dev.IsXInput) {
@@ -6153,6 +6337,7 @@ function Register-ManagerEvents {
     })
     $ui.BtnDevTest.Add_Click({
         if ($script:UI.DevList.SelectedItems.Count -gt 0) { $script:UI.JoyWantInstance = [string]$script:UI.DevList.SelectedItems[0].Tag }
+        $script:UI.JoyAll.Checked = $false
         if ($script:UI.Tabs.SelectedTab.Name -eq 'Test') { Fill-JoyCombo }
         else { $script:UI.Tabs.SelectedTab = $script:UI.Tabs.TabPages['Test'] }
     })
