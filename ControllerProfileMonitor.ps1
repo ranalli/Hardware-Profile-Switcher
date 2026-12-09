@@ -36,7 +36,7 @@
 #>
 
 # Bump this before publishing a new release: running copies compare it with the published script to detect updates.
-$script:AppVersion  = '6.7.0'
+$script:AppVersion  = '6.8.0'
 $script:AppName     = 'Controller Profile Monitor'
 # Published copy of this script, used by Check for Updates (and as the install source when run via irm | iex).
 $script:RepoScriptUrl = 'https://raw.githubusercontent.com/ranalli/Hardware-Profile-Switcher/refs/heads/main/ControllerProfileMonitor.ps1'
@@ -126,8 +126,66 @@ Add-Type -AssemblyName System.Windows.Forms, System.Drawing
 Add-Type -AssemblyName Microsoft.VisualBasic
 [System.Windows.Forms.Application]::EnableVisualStyles()
 
+# ---------- Compiled-helper cache ----------
+# The C# helpers below are compiled from the source text in this script. Normally that happens on every launch
+# (several seconds). With the cache on, the result is kept in %LOCALAPPDATA%\SCMonitor\cache and reused:
+#  - each DLL is named after a SHA-256 hash of its C# source, so editing or updating the script rebuilds it;
+#  - the DLL's own SHA-256 is stored beside it and checked before every load; a changed file is discarded and rebuilt.
+# The source of truth stays in this .ps1. Turn the cache off in Settings to compile in memory every time instead.
+$script:TypeCacheDir = Join-Path $script:AppDir 'cache'
+$script:UseTypeCache = $true
+try {
+    if (Test-Path -LiteralPath $script:ConfigPath) {
+        $cfgPeek = Get-Content -LiteralPath $script:ConfigPath -Raw -ErrorAction Stop | ConvertFrom-Json
+        if ($cfgPeek.Settings -and $null -ne $cfgPeek.Settings.CacheCompiledHelpers) { $script:UseTypeCache = [bool]$cfgPeek.Settings.CacheCompiledHelpers }
+    }
+} catch { }
+
+function Get-TextSha256([string]$Text) {
+    $sha = [System.Security.Cryptography.SHA256]::Create()
+    try { return ([BitConverter]::ToString($sha.ComputeHash([System.Text.Encoding]::UTF8.GetBytes($Text))) -replace '-', '') }
+    finally { $sha.Dispose() }
+}
+
+# Loads (or builds, then loads) a cached helper DLL. Returns the DLL path, or $null when compiled in memory instead.
+# -NoLoad: only make sure the DLL exists (used for helpers that run in a separate process).
+function Import-CachedType([string]$Name, [string]$Source, [string[]]$References = @(), [string]$ProbeType = '', [switch]$NoLoad) {
+    $compileInMemory = {
+        $p = @{ Language = 'CSharp'; IgnoreWarnings = $true; TypeDefinition = $Source; ErrorAction = 'Stop' }
+        if ($References.Count) { $p.ReferencedAssemblies = $References }
+        Add-Type @p
+    }
+    if (-not $script:UseTypeCache) { if (-not $NoLoad) { & $compileInMemory }; return $null }
+    try {
+        $key = (Get-TextSha256 ($Source + '|' + ($References -join ',') + '|' + $PSVersionTable.PSVersion + '|' + [Environment]::Version)).Substring(0, 16)
+        if (-not (Test-Path -LiteralPath $script:TypeCacheDir)) { New-Item -ItemType Directory -Path $script:TypeCacheDir -Force | Out-Null }
+        $dll = Join-Path $script:TypeCacheDir "$Name-$key.dll"
+        $sig = "$dll.sha256"
+        $valid = $false
+        if ((Test-Path -LiteralPath $dll) -and (Test-Path -LiteralPath $sig)) {
+            $valid = ((Get-FileHash -LiteralPath $dll -Algorithm SHA256).Hash -eq (Get-Content -LiteralPath $sig -Raw).Trim())
+            if (-not $valid) { Remove-Item -LiteralPath $dll, $sig -Force -ErrorAction SilentlyContinue }
+        }
+        if (-not $valid) {
+            # Old builds of this helper (left by earlier versions of the script)
+            Get-ChildItem -LiteralPath $script:TypeCacheDir -Filter "$Name-*.dll*" -ErrorAction SilentlyContinue |
+                Where-Object { $_.FullName -ne $dll -and $_.FullName -ne $sig } | Remove-Item -Force -ErrorAction SilentlyContinue
+            $p = @{ Language = 'CSharp'; IgnoreWarnings = $true; TypeDefinition = $Source; OutputAssembly = $dll; OutputType = 'Library'; ErrorAction = 'Stop' }
+            if ($References.Count) { $p.ReferencedAssemblies = $References }
+            Add-Type @p
+            Set-Content -LiteralPath $sig -Value (Get-FileHash -LiteralPath $dll -Algorithm SHA256).Hash -Encoding ASCII
+        }
+        if (-not $NoLoad -and -not ($ProbeType -and ($ProbeType -as [type]))) { Add-Type -LiteralPath $dll -ErrorAction Stop }
+        return $dll
+    } catch {
+        # Any cache problem: fall back to the normal in-memory compile
+        if (-not $NoLoad -and -not ($ProbeType -and ($ProbeType -as [type]))) { & $compileInMemory }
+        return $null
+    }
+}
+
 # ---------- Native console hiding ----------
-Add-Type -Language CSharp -TypeDefinition @'
+$script:SrcConsole = @'
 using System;
 using System.Runtime.InteropServices;
 
@@ -158,11 +216,12 @@ public static class Win32Tweaks
     }
 }
 '@
+Import-CachedType 'Console' $script:SrcConsole @() 'Win32Console' | Out-Null
 
 [Win32Console]::Hide()
 
 # ---------- Native audio endpoint enumeration & default switching (Core Audio + IPolicyConfig) ----------
-Add-Type -Language CSharp -IgnoreWarnings -TypeDefinition @'
+$script:SrcAudio = @'
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
@@ -890,10 +949,11 @@ public static class AudioSwitcher
     }
 }
 '@
+Import-CachedType 'Audio' $script:SrcAudio @() 'AudioSwitcher' | Out-Null
 
 # Form used while recording a push-to-talk hotkey: it swallows keystrokes so pressing Space/Enter/Alt etc.
 # doesn't click a button or open the window menu. (The global hook records the key independently.)
-Add-Type -ReferencedAssemblies System.Windows.Forms, System.Drawing -Language CSharp -IgnoreWarnings -TypeDefinition @'
+$script:SrcPttForm = @'
 using System;
 using System.Windows.Forms;
 
@@ -909,6 +969,7 @@ public class PttCaptureForm : Form
     }
 }
 '@
+Import-CachedType 'PttForm' $script:SrcPttForm @('System.Windows.Forms', 'System.Drawing') 'PttCaptureForm' | Out-Null
 
 # ---------- Controller test: raw HID input + XInput, read directly (works while a game has focus) ----------
 # Compiled separately and inside try/catch: if it fails, only the Test tab is unavailable.
@@ -1866,7 +1927,7 @@ public class JoystickView : Control
 $script:JoyAvailable = $false
 $script:JoyError = ''
 try {
-    Add-Type -ReferencedAssemblies System.Windows.Forms, System.Drawing -Language CSharp -IgnoreWarnings -TypeDefinition $script:JoySource -ErrorAction Stop
+    [void](Import-CachedType 'JoySource' $script:JoySource @('System.Windows.Forms', 'System.Drawing') 'JoyMonitor')
     $script:JoyAvailable = $true
 } catch {
     $script:JoyError = ($_.Exception.Message -split "`n" | Select-Object -First 6) -join ' '
@@ -2108,7 +2169,7 @@ public static class DiProbe
 # ---------- USB tree (cfgmgr32): which controller, hub and port every device is plugged into ----------
 $script:UsbTreeOk = $false
 try {
-    Add-Type -Language CSharp -IgnoreWarnings -ErrorAction Stop -TypeDefinition @'
+    $script:SrcDevTree = @'
 using System;
 using System.Collections.Generic;
 using System.Runtime.InteropServices;
@@ -2195,10 +2256,69 @@ public static class DevTree
     }
 }
 '@
+    [void](Import-CachedType 'DevTree' $script:SrcDevTree @() 'DevTree')
     $script:UsbTreeOk = $true
 } catch {
     $script:UsbTreeError = $_.Exception.Message
 }
+
+# ---------- Process start/stop events (so the poller only works when something actually changed) ----------
+$script:ProcWatchSource = @'
+using System;
+using System.Management;
+using System.Runtime.InteropServices;
+
+public static class ProcWatch
+{
+    static volatile bool dirty = true;
+    static ManagementEventWatcher startW, stopW;
+
+    public static bool Start()
+    {
+        try
+        {
+            startW = new ManagementEventWatcher(new WqlEventQuery("SELECT ProcessName FROM Win32_ProcessStartTrace"));
+            stopW = new ManagementEventWatcher(new WqlEventQuery("SELECT ProcessName FROM Win32_ProcessStopTrace"));
+            startW.EventArrived += OnEvent;
+            stopW.EventArrived += OnEvent;
+            startW.Start();
+            stopW.Start();
+            return true;
+        }
+        catch { Stop(); return false; }
+    }
+
+    static void OnEvent(object sender, EventArrivedEventArgs e) { dirty = true; }
+
+    // True once after any process started or stopped
+    public static bool TakeDirty() { bool d = dirty; dirty = false; return d; }
+
+    public static void Stop()
+    {
+        try { if (startW != null) { startW.Stop(); startW.Dispose(); } } catch { }
+        try { if (stopW != null) { stopW.Stop(); stopW.Dispose(); } } catch { }
+        startW = null; stopW = null;
+    }
+
+    [DllImport("psapi.dll")] static extern bool EmptyWorkingSet(IntPtr hProcess);
+
+    // Hands unused memory back to Windows (used when the manager window is closed to the tray)
+    public static void TrimMemory()
+    {
+        GC.Collect();
+        GC.WaitForPendingFinalizers();
+        GC.Collect();
+        try { EmptyWorkingSet(System.Diagnostics.Process.GetCurrentProcess().Handle); } catch { }
+    }
+}
+'@
+$script:ProcWatchOk = $false
+try {
+    [void](Import-CachedType 'ProcWatch' $script:ProcWatchSource @('System.Management') 'ProcWatch')
+    $script:ProcWatchLoaded = $true
+} catch { $script:ProcWatchLoaded = $false }
+$script:LastFullPoll = [DateTime]::MinValue
+$script:PollHeartbeatSec = 15
 
 # ---------- Paths & Logging ----------
 $baseDir = if ($script:SourceScriptPath) { Split-Path -Parent $script:SourceScriptPath } else { $script:AppDir }
@@ -2657,6 +2777,7 @@ $script:AppSettings = [pscustomobject]@{
     LogLevel          = 'Info'
     ShowNotifications = $true
     AutoFixInterfaces = $true
+    CacheCompiledHelpers = $true
 }
 
 # ---------- Profile model ----------
@@ -2834,6 +2955,7 @@ function Load-Config {
                 if ($null -ne $raw.Settings.AutoUpdate) { $script:AppSettings.AutoUpdate = [bool]$raw.Settings.AutoUpdate }
                 if ($null -ne $raw.Settings.ShowNotifications) { $script:AppSettings.ShowNotifications = [bool]$raw.Settings.ShowNotifications }
                 if ($null -ne $raw.Settings.AutoFixInterfaces) { $script:AppSettings.AutoFixInterfaces = [bool]$raw.Settings.AutoFixInterfaces }
+                if ($null -ne $raw.Settings.CacheCompiledHelpers) { $script:AppSettings.CacheCompiledHelpers = [bool]$raw.Settings.CacheCompiledHelpers }
                 if ($raw.Settings.LogLevel) {
                     $lv = $script:LogLevels | Where-Object { $_ -ieq [string]$raw.Settings.LogLevel } | Select-Object -First 1
                     if ($lv) { $script:AppSettings.LogLevel = [string]$lv }
@@ -3771,21 +3893,26 @@ function Set-DeviceStateById([string]$InstanceId, [bool]$Enable) {
     }
 }
 
+# Names of running processes, lower-case; one snapshot is shared by every check made within ~1 s
+$script:ProcSnap = $null
+$script:ProcSnapTime = [DateTime]::MinValue
+function Get-RunningProcessNames {
+    if ($null -eq $script:ProcSnap -or ([DateTime]::UtcNow - $script:ProcSnapTime).TotalMilliseconds -gt 1000) {
+        $set = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+        foreach ($p in [System.Diagnostics.Process]::GetProcesses()) {
+            try { [void]$set.Add($p.ProcessName) } catch { } finally { $p.Dispose() }
+        }
+        $script:ProcSnap = $set
+        $script:ProcSnapTime = [DateTime]::UtcNow
+    }
+    return ,$script:ProcSnap
+}
+
 function Test-AnyProcessRunning([string[]]$ProcessNames) {
     if (-not $ProcessNames -or $ProcessNames.Count -eq 0) { return $false }
-    $targets = $ProcessNames | ForEach-Object { $_.ToLowerInvariant() }
-    $found = $false
-
-    foreach ($p in [System.Diagnostics.Process]::GetProcesses()) {
-        try {
-            if (-not $found -and ($targets -contains $p.ProcessName.ToLowerInvariant())) {
-                $found = $true
-            }
-        } catch { } finally {
-            $p.Dispose()
-        }
-    }
-    return $found
+    $set = Get-RunningProcessNames
+    foreach ($n in $ProcessNames) { if ($n -and $set.Contains($n)) { return $true } }
+    return $false
 }
 
 function Get-ProcessNamesFromPaths([string[]]$ExePaths) {
@@ -5049,6 +5176,7 @@ function Close-ControllerGrabbers([object[]]$Apps) {
         foreach ($procId in $a.Ids) { Stop-Process -Id $procId -Force -ErrorAction SilentlyContinue }
         Write-Log "Joystick IDs: closed '$($a.Name)' before the repair."
     }
+    $script:ProcSnap = $null
     Start-Sleep -Milliseconds 500
 }
 
@@ -5781,6 +5909,7 @@ function Apply-ProfileState([string]$TargetProfileName, [bool]$ForceReapply = $f
                 $procName = [System.IO.Path]::GetFileNameWithoutExtension($oldExe)
                 if (Test-AnyProcessRunning @($procName)) {
                     Stop-Process -Name $procName -Force -ErrorAction SilentlyContinue
+                    $script:ProcSnap = $null
                     Write-Log "Closed secondary app '$procName'."
                 }
             }
@@ -5863,7 +5992,7 @@ function Show-SettingsDialog {
     $dlg.StartPosition = 'CenterScreen'
     $dlg.TopMost = $true
     try { $dlg.Icon = $script:Tray.Icon } catch { }
-    $dlg.ClientSize = New-Object System.Drawing.Size(390, 376)
+    $dlg.ClientSize = New-Object System.Drawing.Size(390, 402)
 
     $chkStartup = New-Object System.Windows.Forms.CheckBox
     $chkStartup.Text = 'Launch at Startup'
@@ -5909,18 +6038,24 @@ function Show-SettingsDialog {
     $chkIface.Location = New-Object System.Drawing.Point(16, 170)
     $chkIface.Checked = [bool]$script:AppSettings.AutoFixInterfaces
 
+    $chkCache = New-Object System.Windows.Forms.CheckBox
+    $chkCache.Text = 'Cache compiled helpers for faster startup (hash-checked)'
+    $chkCache.AutoSize = $true
+    $chkCache.Location = New-Object System.Drawing.Point(16, 196)
+    $chkCache.Checked = [bool]$script:AppSettings.CacheCompiledHelpers
+
     $lblLog = New-Object System.Windows.Forms.Label
     $lblLog.Text = 'Logging:'
     $lblLog.AutoSize = $false
     $lblLog.TextAlign = 'MiddleLeft'
     $lblLog.Size = New-Object System.Drawing.Size(60, 24)
-    $lblLog.Location = New-Object System.Drawing.Point(16, 208)
+    $lblLog.Location = New-Object System.Drawing.Point(16, 234)
 
     $cmbLog = New-Object System.Windows.Forms.ComboBox
     $cmbLog.DropDownStyle = 'DropDownList'
     [void]$cmbLog.Items.AddRange(@('Disabled', 'Info', 'Debug'))
     $cmbLog.Size = New-Object System.Drawing.Size(120, 24)
-    $cmbLog.Location = New-Object System.Drawing.Point(80, 208)
+    $cmbLog.Location = New-Object System.Drawing.Point(80, 234)
     $idx = $cmbLog.Items.IndexOf([string]$script:AppSettings.LogLevel)
     $cmbLog.SelectedIndex = $(if ($idx -ge 0) { $idx } else { 1 })
 
@@ -5929,21 +6064,21 @@ function Show-SettingsDialog {
     $lblLogHelp.ForeColor = [System.Drawing.SystemColors]::GrayText
     $lblLogHelp.AutoSize = $false
     $lblLogHelp.Size = New-Object System.Drawing.Size(358, 76)
-    $lblLogHelp.Location = New-Object System.Drawing.Point(16, 240)
+    $lblLogHelp.Location = New-Object System.Drawing.Point(16, 266)
 
     $btnFolder = New-Object System.Windows.Forms.Button
     $btnFolder.Text = 'Open config and logs folder'
     $btnFolder.Size = New-Object System.Drawing.Size(200, 28)
-    $btnFolder.Location = New-Object System.Drawing.Point(16, 332)
+    $btnFolder.Location = New-Object System.Drawing.Point(16, 358)
 
     $btnClose = New-Object System.Windows.Forms.Button
     $btnClose.Text = 'Close'
     $btnClose.Size = New-Object System.Drawing.Size(90, 28)
-    $btnClose.Location = New-Object System.Drawing.Point(284, 332)
+    $btnClose.Location = New-Object System.Drawing.Point(284, 358)
     $btnClose.DialogResult = [System.Windows.Forms.DialogResult]::Cancel
     $dlg.CancelButton = $btnClose
 
-    $dlg.Controls.AddRange(@($chkStartup, $chkAuto, $chkAutoInst, $btnUpdate, $lblVer, $chkNotify, $chkIface, $lblLog, $cmbLog, $lblLogHelp, $btnFolder, $btnClose))
+    $dlg.Controls.AddRange(@($chkStartup, $chkAuto, $chkAutoInst, $btnUpdate, $lblVer, $chkNotify, $chkIface, $chkCache, $lblLog, $cmbLog, $lblLogHelp, $btnFolder, $btnClose))
 
     $chkStartup.Add_Click({
         try { Set-Startup $chkStartup.Checked }
@@ -5965,6 +6100,14 @@ function Show-SettingsDialog {
         $script:AppSettings.AutoUpdate = $chkAutoInst.Checked
         Save-Config
         Write-Log "Setting changed: install updates automatically = $($chkAutoInst.Checked)"
+    })
+    $chkCache.Add_Click({
+        $script:AppSettings.CacheCompiledHelpers = $chkCache.Checked
+        Save-Config
+        if (-not $chkCache.Checked) {
+            try { Get-ChildItem -LiteralPath $script:TypeCacheDir -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue } catch { }
+        }
+        Write-Log "Setting changed: cache compiled helpers = $($chkCache.Checked) (takes effect at next start)"
     })
     $chkIface.Add_Click({
         $script:AppSettings.AutoFixInterfaces = $chkIface.Checked
@@ -7015,8 +7158,17 @@ $script:DiCacheTime = [DateTime]::MinValue
 # Runs the DirectInput helper in its own PowerShell process and returns its output lines (or $null on failure)
 function Invoke-DiHelper([string]$Mode, [string]$DevicePath = '') {
     $file = Join-Path $script:AppDir 'diprobe.ps1'
-    $text = "param([string]`$Mode, [string]`$DevicePath)`r`n`$src = @'`r`n$($script:DiProbeSource)`r`n'@`r`n`$src2 = @'`r`n$($script:JoyIdProbeSource)`r`n'@`r`n" + @'
-try { Add-Type -Language CSharp -IgnoreWarnings -ErrorAction Stop -TypeDefinition $src; Add-Type -Language CSharp -IgnoreWarnings -ErrorAction Stop -TypeDefinition $src2 } catch { "ERR|compile: $($_.Exception.Message)"; exit 2 }
+    # The helper loads the cached, hash-checked DLLs when available (fast); otherwise it compiles the source itself
+    $dllDi = ''; $dllJoy = ''
+    if ($script:UseTypeCache) {
+        try { $dllDi = [string](Import-CachedType 'DiProbe' $script:DiProbeSource @() '' -NoLoad) } catch { }
+        try { $dllJoy = [string](Import-CachedType 'JoyIdProbe' $script:JoyIdProbeSource @() '' -NoLoad) } catch { }
+    }
+    $text = "param([string]`$Mode, [string]`$DevicePath, [string]`$DllDi, [string]`$DllJoy)`r`n`$src = @'`r`n$($script:DiProbeSource)`r`n'@`r`n`$src2 = @'`r`n$($script:JoyIdProbeSource)`r`n'@`r`n" + @'
+try {
+    if ($DllDi -and (Test-Path -LiteralPath $DllDi)) { Add-Type -LiteralPath $DllDi -ErrorAction Stop } else { Add-Type -Language CSharp -IgnoreWarnings -ErrorAction Stop -TypeDefinition $src }
+    if ($DllJoy -and (Test-Path -LiteralPath $DllJoy)) { Add-Type -LiteralPath $DllJoy -ErrorAction Stop } else { Add-Type -Language CSharp -IgnoreWarnings -ErrorAction Stop -TypeDefinition $src2 }
+} catch { "ERR|compile: $($_.Exception.Message)"; exit 2 }
 if ($Mode -eq 'notify') {
     [JoyIdProbe]::NotifyChanged()
     'DONE'
@@ -7040,7 +7192,7 @@ if ($Mode -eq 'notify') {
         if ($old -ne $text) { [System.IO.File]::WriteAllText($file, $text, (New-Object System.Text.UTF8Encoding($true))) }
         $psi = New-Object System.Diagnostics.ProcessStartInfo
         $psi.FileName = Join-Path $PSHOME 'powershell.exe'
-        $psi.Arguments = "-NoProfile -NonInteractive -ExecutionPolicy Bypass -File `"$file`" -Mode $Mode" + $(if ($DevicePath) { " -DevicePath `"$DevicePath`"" } else { '' })
+        $psi.Arguments = "-NoProfile -NonInteractive -ExecutionPolicy Bypass -File `"$file`" -Mode $Mode" + $(if ($DevicePath) { " -DevicePath `"$DevicePath`"" } else { '' }) + $(if ($dllDi) { " -DllDi `"$dllDi`"" } else { '' }) + $(if ($dllJoy) { " -DllJoy `"$dllJoy`"" } else { '' })
         $psi.UseShellExecute = $false; $psi.CreateNoWindow = $true; $psi.RedirectStandardOutput = $true
         $proc = [System.Diagnostics.Process]::Start($psi)
         $read = $proc.StandardOutput.ReadToEndAsync()
@@ -9026,6 +9178,7 @@ function Register-ManagerEvents {
             $script:UI.Form.Hide()
             $script:UI.LogTimer.Stop()
             $script:UI.DashTimer.Stop()
+            if ($script:ProcWatchLoaded) { try { [ProcWatch]::TrimMemory() } catch { } }
         }
     })
 
@@ -9518,6 +9671,7 @@ if ($script:PerfState) {
 # ---------- Dynamic Poller Loop ----------
 function Check-Pollers {
     if ($script:IsPaused) { return }
+    $script:ProcSnap = $null   # fresh process snapshot for this check
     # First poll after launch: enforce the state fully (devices may be left over from before a reboot or a crash)
     $force = -not $script:StartupStateApplied
     $script:StartupStateApplied = $true
@@ -9564,6 +9718,9 @@ $script:InPoll = $false
 $script:Timer.Add_Tick({
     # Re-entrancy guard: ordered controller enabling and busy dialogs pump messages, which can fire this timer again
     if ($script:InPoll) { return }
+    # With process events running, only do the full check when a program started/stopped, or every 15 s as a safety net
+    if ($script:ProcWatchOk -and -not ([ProcWatch]::TakeDirty()) -and ([DateTime]::UtcNow - $script:LastFullPoll).TotalSeconds -lt $script:PollHeartbeatSec) { return }
+    $script:LastFullPoll = [DateTime]::UtcNow
     $script:InPoll = $true
     try { Check-Pollers }
     catch { Write-Log "Tick error: $($_.Exception.Message)" }
@@ -9610,6 +9767,10 @@ Write-Log "Environment: PowerShell $($PSVersionTable.PSVersion), $([Environment]
 Write-Log 'Dynamic Poller Engine Started Successfully.' 'Debug'
 if (-not $script:JoyAvailable) { Write-Log "Controller test unavailable: $($script:JoyError)" }
 Check-Pollers
+if ($script:ProcWatchLoaded) {
+    try { $script:ProcWatchOk = [ProcWatch]::Start() } catch { $script:ProcWatchOk = $false }
+    Write-Log $(if ($script:ProcWatchOk) { 'Process events active: the poller only runs when a program starts or stops (plus a 15 s check).' } else { 'Process events unavailable; polling every 3 s instead.' })
+}
 $script:StartupDone = $true
 $script:Timer.Start()
 
@@ -9630,6 +9791,7 @@ try {
     Apply-ProfileState -TargetProfileName ''
     try { [PushToTalk]::Shutdown() } catch { }
     try { $script:Mutex.ReleaseMutex() } catch { }
+    if ($script:ProcWatchOk) { try { [ProcWatch]::Stop() } catch { } }
     Clear-SessionMarker
     Write-Log 'Exited.'
 }
