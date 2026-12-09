@@ -36,7 +36,7 @@
 #>
 
 # Bump this before publishing a new release: running copies compare it with the published script to detect updates.
-$script:AppVersion  = '6.5.1'
+$script:AppVersion  = '6.5.2'
 $script:AppName     = 'Controller Profile Monitor'
 # Published copy of this script, used by Check for Updates (and as the install source when run via irm | iex).
 $script:RepoScriptUrl = 'https://raw.githubusercontent.com/ranalli/Hardware-Profile-Switcher/refs/heads/main/ControllerProfileMonitor.ps1'
@@ -4747,6 +4747,14 @@ function Get-JoyIdRows {
                 }
             }
         }
+    }
+    # Disabled controllers with no slot: listed too, so every connected game controller appears
+    $listed = @{}
+    foreach ($row in $rows) { foreach ($d in @($row.Devices)) { if ($d) { $listed[[string]$d.InstanceId] = $true } } }
+    foreach ($g in @($games | Where-Object { $_.Status -ne 'Enabled' -and -not $listed.ContainsKey([string]$_.InstanceId) } | Sort-Object ActualProductName)) {
+        $sv = Get-DeviceJoyId ([string]$g.InstanceId)
+        $svText = if ($null -ne $sv) { "saved ID $($sv + 1)" } else { 'no saved ID yet' }
+        $rows.Add([pscustomobject]@{ Slot = 0; VidPid = ([string]$g.VidPid).ToUpperInvariant(); Kind = 'Reserved'; Status = "Reserved - disabled by a profile, not in the ID table ($svText)"; Name = [string]$g.ActualProductName; Sees = ''; Users = (Get-DeviceUsers ([string]$g.InstanceId)); Devices = @($g) })
     }
     return $rows
 }
