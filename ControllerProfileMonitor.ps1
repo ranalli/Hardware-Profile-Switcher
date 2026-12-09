@@ -36,7 +36,7 @@
 #>
 
 # Bump this before publishing a new release: running copies compare it with the published script to detect updates.
-$script:AppVersion  = '6.4.2'
+$script:AppVersion  = '6.4.4'
 $script:AppName     = 'Controller Profile Monitor'
 # Published copy of this script, used by Check for Updates (and as the install source when run via irm | iex).
 $script:RepoScriptUrl = 'https://raw.githubusercontent.com/ranalli/Hardware-Profile-Switcher/refs/heads/main/ControllerProfileMonitor.ps1'
@@ -1949,6 +1949,7 @@ public class DiDeviceInfo
 {
     public string Name;
     public string Product;
+    public string Instance;
     public int Vid;
     public int Pid;
     public int UsagePage;
@@ -1986,7 +1987,7 @@ public static class DiProbe
     {
         DIDEVICEINSTANCEW d = (DIDEVICEINSTANCEW)Marshal.PtrToStructure(p, typeof(DIDEVICEINSTANCEW));
         DiDeviceInfo i = new DiDeviceInfo();
-        i.Name = d.tszInstanceName; i.Product = d.tszProductName;
+        i.Name = d.tszInstanceName; i.Product = d.tszProductName; i.Instance = d.guidInstance.ToString();
         byte[] b = d.guidProduct.ToByteArray();
         i.Vid = b[0] | (b[1] << 8); i.Pid = b[2] | (b[3] << 8);
         i.UsagePage = d.wUsagePage; i.Usage = d.wUsage; i.DevType = d.dwDevType;
@@ -4399,6 +4400,78 @@ function Backup-DirectInputKey([string]$Reason) {
     & reg.exe export "HKCU\$($script:JoyPropsBase)\DirectInput" $file /y 2>&1 | Out-Null
 }
 
+function Format-RegValue($v) {
+    if ($v -is [byte[]]) {
+        if ($v.Length -eq 16) { return ([Guid]::new($v)).ToString() }
+        return (($v | ForEach-Object { $_.ToString('X2') }) -join ' ')
+    }
+    return [string]$v
+}
+
+# Every value under a model's Calibration\<n> and DeviceInstances keys, flattened: @{ VidPid; Where; Name; Value }
+function Get-DiModelRecords([string]$VidPid) {
+    $out = @()
+    $base = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey("$($script:JoyPropsBase)\DirectInput\$VidPid")
+    if (-not $base) { return $out }
+    try {
+        foreach ($sub in @('Calibration', 'DeviceInstances')) {
+            $k = $base.OpenSubKey($sub)
+            if (-not $k) { continue }
+            try {
+                foreach ($n in $k.GetValueNames()) { $out += [pscustomobject]@{ VidPid = $VidPid; Where = $sub; Name = $n; Value = (Format-RegValue $k.GetValue($n)) } }
+                foreach ($child in $k.GetSubKeyNames()) {
+                    $ck = $k.OpenSubKey($child)
+                    if (-not $ck) { continue }
+                    try {
+                        foreach ($n in $ck.GetValueNames()) {
+                            if ($n -eq 'Joystick Id') { continue }
+                            $out += [pscustomobject]@{ VidPid = $VidPid; Where = "$sub\$child"; Name = $n; Value = (Format-RegValue $ck.GetValue($n)) }
+                        }
+                    } finally { $ck.Close() }
+                }
+            } finally { $k.Close() }
+        }
+    } finally { $base.Close() }
+    return $out
+}
+
+# GUID-looking values shared between two different connected models (DirectInput lists only one device per GUID)
+function Get-DiGuidClashes {
+    $models = @($script:DeviceCache | Where-Object { $_ -and $_.IsGameController } | ForEach-Object { ([string]$_.VidPid).ToUpperInvariant() } | Where-Object { $_ } | Select-Object -Unique)
+    $recs = @()
+    foreach ($m in $models) { $recs += @(Get-DiModelRecords $m | Where-Object { $_.Value -match '^[0-9a-f]{8}-[0-9a-f]{4}-' }) }
+    $out = @()
+    foreach ($g in @($recs | Group-Object Value | Where-Object { @($_.Group | ForEach-Object { $_.VidPid } | Select-Object -Unique).Count -gt 1 })) {
+        $out += [pscustomobject]@{ Guid = $g.Name; Records = @($g.Group) }
+    }
+    return $out
+}
+
+# Deletes every saved value holding the given GUID in one model's DirectInput records (Windows makes a new one)
+function Remove-DiGuidRecords([string]$VidPid, [string]$Guid) {
+    $base = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey("$($script:JoyPropsBase)\DirectInput\$VidPid", $true)
+    if (-not $base) { return 0 }
+    $n = 0
+    try {
+        foreach ($sub in @('Calibration', 'DeviceInstances')) {
+            $k = $base.OpenSubKey($sub, $true)
+            if (-not $k) { continue }
+            try {
+                $keys = @(@($k) + @($k.GetSubKeyNames() | ForEach-Object { $k.OpenSubKey($_, $true) } | Where-Object { $_ }))
+                foreach ($kk in $keys) {
+                    foreach ($vn in $kk.GetValueNames()) {
+                        if ((Format-RegValue $kk.GetValue($vn)) -eq $Guid) { $kk.DeleteValue($vn, $false); $n++ }
+                    }
+                    if ($kk -ne $k) { $kk.Close() }
+                }
+            } finally { $k.Close() }
+        }
+        try { $base.DeleteSubKeyTree('DeviceInstances', $false) } catch { }
+    } finally { $base.Close() }
+    Write-Log "Joystick IDs: removed $n saved record(s) with GUID $Guid from $VidPid."
+    return $n
+}
+
 function Backup-DeviceJoyIds([string]$Reason, [string[]]$InstanceIds) {
     $vps = @($InstanceIds | Where-Object { $_ -match 'VID_[0-9A-F]{4}&PID_[0-9A-F]{4}' } | ForEach-Object { [regex]::Match($_, 'VID_[0-9A-F]{4}&PID_[0-9A-F]{4}').Value.ToUpperInvariant() } | Select-Object -Unique)
     if ($vps.Count) { [void](Backup-JoyRegistry $Reason $vps) }
@@ -4685,6 +4758,12 @@ function Invoke-JoyIdFix {
     $clear = @($rows | Where-Object { $_.Slot -gt 0 -and $_.Kind -in @('Broken', 'Stale', 'Duplicate') })
     $missing = @($rows | Where-Object { $_.Kind -in @('Missing', 'Clash') })
     $clashes = @(Get-JoyIdClashes (Get-DirectInputVidPids -Fresh))
+    $missingVps = @($missing | ForEach-Object { $_.VidPid })
+    $guidFixes = @()
+    foreach ($g in @(Get-DiGuidClashes)) {
+        foreach ($rc in @($g.Records | Where-Object { $missingVps -contains $_.VidPid })) { $guidFixes += [pscustomobject]@{ VidPid = $rc.VidPid; Guid = $g.Guid } }
+    }
+    $guidFixes = @($guidFixes | Sort-Object VidPid, Guid -Unique)
     $apps = @(Get-ControllerGrabberProcesses)
     if ($clear.Count -eq 0 -and $missing.Count -eq 0 -and $clashes.Count -eq 0) {
         $msg = 'No problems found.'
@@ -4697,6 +4776,7 @@ function Invoke-JoyIdFix {
     $plan = @()
     foreach ($a in $apps) { $plan += "Close $($a.Title)$(if ($a.ProfileApp) { ' (reopened afterwards)' })" }
     foreach ($r in $clear) { $plan += "Clear ID $($r.Slot): $($r.Name) - $($r.Kind.ToLower())" }
+    foreach ($gf in $guidFixes) { $plan += "Remove the GUID $($gf.Guid) that $($gf.VidPid) shares with another controller (Windows creates a new one)" }
     # Free saved IDs: not used by any other connected controller (enabled or disabled) or by another model's table slot
     $newIds = @{}
     if ($clashes.Count) {
@@ -4719,7 +4799,7 @@ function Invoke-JoyIdFix {
     foreach ($d in $reconnect) { $plan += "Reconnect $($d.ActualProductName) so Windows registers it again" }
     $plan += 'Check again whether games can see every controller'
     if (-not (Confirm-Action 'Fix joystick IDs' "These steps will run:`n`n- $($plan -join "`n- ")`n`nClose any game first. Working IDs are left alone. A backup is saved first.")) { return }
-    [void](Backup-JoyRegistry 'fix' @($clear | ForEach-Object { $_.VidPid } | Select-Object -Unique))
+    [void](Backup-JoyRegistry 'fix' @(@($clear | ForEach-Object { $_.VidPid }) + @($guidFixes | ForEach-Object { $_.VidPid }) | Select-Object -Unique))
     if ($newIds.Count) { Backup-DeviceJoyIds 'fix' @($newIds.Keys) }
     $state = @{ Reopened = @() }
     Invoke-WithPollerHeld {
@@ -4729,6 +4809,7 @@ function Invoke-JoyIdFix {
                 try { Close-ControllerGrabbers $apps } finally { Clear-Busy }
             }
             foreach ($root in @(Get-JoyTableRoots)) { foreach ($r in $clear) { Clear-JoySlot $root $r.Slot } }
+            foreach ($gf in $guidFixes) { try { [void](Remove-DiGuidRecords $gf.VidPid $gf.Guid) } catch { Write-Log "Joystick IDs: couldn't remove GUID records: $($_.Exception.Message)" } }
             foreach ($inst in @($newIds.Keys)) {
                 try {
                     Set-DeviceJoyId $inst $newIds[$inst]
@@ -6435,7 +6516,7 @@ if ($Mode -eq 'notify') {
         $r = [JoyIdProbe]::Probe($id, [ref]$v, [ref]$p, [ref]$a, [ref]$b)
         'SLOT|{0}|{1}|{2}|{3}' -f ($id + 1), $r, $a, $b
     }
-    foreach ($d in @([DiProbe]::Enumerate())) { 'DEV|{0:X4}|{1:X4}|{2}' -f $d.Vid, $d.Pid, $d.Product }
+    foreach ($d in @([DiProbe]::Enumerate())) { 'DEV|{0:X4}|{1:X4}|{2}|{3}' -f $d.Vid, $d.Pid, $d.Instance, $d.Product }
     if ([DiProbe]::LastError) { "ERR|$([DiProbe]::LastError)" }
     'DONE'
 }
@@ -6489,6 +6570,7 @@ function Get-DirectInputVidPids([switch]$Fresh) {
         $slots[[int]$x[1]] = @{ Result = [int]$x[2]; Axes = [int]$x[3]; Buttons = [int]$x[4] }
     }
     $script:SlotCache = $slots
+    $script:DiInstances = @($lines | Where-Object { $_ -like 'DEV|*' } | ForEach-Object { $x = $_ -split '\|', 5; [pscustomobject]@{ VidPid = "VID_$($x[1])&PID_$($x[2])"; Guid = $x[3]; Name = $x[4] } })
     $script:DiCache = $list
     $script:DiCacheTime = [DateTime]::UtcNow
     return ,$list
@@ -6672,7 +6754,29 @@ function Invoke-ControllerDiagnosis($Row) {
             $out.Add('')
         }
 
-        # 7. DirectInput's per-model settings
+        # 7. Instance GUIDs: DirectInput lists only one controller per GUID
+        if ($script:DiInstances) {
+            $out.Add('DirectInput instance GUIDs (controllers games see):')
+            foreach ($inst in $script:DiInstances) { $out.Add("  $($inst.Guid)  $($inst.VidPid)  $($inst.Name)") }
+        }
+        $vpcModels = @(@($vp) + @($script:DeviceCache | Where-Object { $_ -and $_.IsGameController -and $_.Status -eq 'Enabled' } | ForEach-Object { ([string]$_.VidPid).ToUpperInvariant() }) | Where-Object { $_ } | Select-Object -Unique)
+        $out.Add('Saved DirectInput records for the enabled controllers:')
+        foreach ($m in $vpcModels) {
+            $recs = @(Get-DiModelRecords $m)
+            if ($recs.Count -eq 0) { $out.Add("  $m : (none)"); continue }
+            foreach ($rc in $recs) { $out.Add("  $m  $($rc.Where)  $($rc.Name) = $($rc.Value)") }
+        }
+        $gc = @(Get-DiGuidClashes)
+        foreach ($g in $gc) {
+            $who = (@($g.Records | ForEach-Object { "$($_.VidPid) $($_.Where)\$($_.Name)" }) -join '; ')
+            $out.Add("[PROBLEM] The same GUID $($g.Guid) is saved for different controllers: $who")
+            if (@($g.Records | Where-Object { $_.VidPid -eq $vp }).Count) {
+                $causes.Insert(0, "GUID clash: this controller's saved DirectInput GUID is also saved for another connected controller, so DirectInput shows only one of them. Click Fix problems to give it a new one.")
+            }
+        }
+        $out.Add('')
+
+        # 8. DirectInput's per-model settings
         foreach ($loc in @("HKCU:\$($script:JoyPropsBase)\Joystick\OEM\$vp", "HKLM:\$($script:JoyPropsBase)\Joystick\OEM\$vp", "HKCU:\$($script:JoyPropsBase)\DirectInput\$vp")) {
             if (-not (Test-Path -LiteralPath $loc)) { continue }
             $p = Get-ItemProperty -LiteralPath $loc
@@ -7176,6 +7280,66 @@ function Fill-JoyProfileCombo {
 }
 
 # Shows "Activate 'X'" when the chosen profile isn't active (its controllers are disabled), or "Release" when it's on manually
+# ---------- Test mode: every game controller switched on, poller paused, profile state put back afterwards ----------
+$script:AllOnTest = $null
+
+function Update-AllOnButton {
+    $ui = $script:UI
+    if (-not $ui -or -not $ui.BtnJoyAllOn) { return }
+    if ($script:AllOnTest) {
+        $ui.BtnJoyAllOn.Text = 'Restore profile state'
+        $ui.BtnJoyAllOn.FlatStyle = 'Flat'; $ui.BtnJoyAllOn.BackColor = $script:Theme.Warn; $ui.BtnJoyAllOn.ForeColor = [System.Drawing.Color]::White
+    } else {
+        $ui.BtnJoyAllOn.Text = 'Enable all controllers'
+        $ui.BtnJoyAllOn.FlatStyle = 'Standard'; $ui.BtnJoyAllOn.BackColor = [System.Drawing.SystemColors]::Control; $ui.BtnJoyAllOn.ForeColor = [System.Drawing.SystemColors]::ControlText
+    }
+}
+
+function Enable-AllControllersForTest {
+    if ($script:AllOnTest) { return }
+    if ($null -eq $script:DeviceCache) {
+        [void][System.Windows.Forms.MessageBox]::Show('The controller list is still loading. Try again in a few seconds.', $script:AppName)
+        Request-DeviceScan $false
+        return
+    }
+    $off = @(Get-PresentGameControllers | Where-Object { $_.Status -ne 'Enabled' })
+    $script:AllOnTest = @{ WasPaused = $script:IsPaused; Enabled = @($off | ForEach-Object { [string]$_.InstanceId }) }
+    $script:IsPaused = $true
+    Write-Log "Test mode: enabling all game controllers ($($off.Count) were disabled); poller paused."
+    Set-Busy 'Enabling all controllers...'
+    try {
+        $n = 0
+        foreach ($d in $off) {
+            $n++
+            $script:UI.StatusText.Text = "Enabling $n of $($off.Count): $($d.ActualProductName)"
+            Enable-PnpDevice -InstanceId ([string]$d.InstanceId) -Confirm:$false -ErrorAction SilentlyContinue
+            [System.Windows.Forms.Application]::DoEvents()
+        }
+    } finally { Clear-Busy "All controllers enabled ($($off.Count) switched on). The poller is paused until you click Restore profile state." }
+    Update-AllOnButton
+    Update-ManagerHeader
+    Request-DeviceScan $false
+}
+
+function Restore-AfterAllControllersTest {
+    $t = $script:AllOnTest
+    if (-not $t) { return }
+    $script:AllOnTest = $null
+    $script:IsPaused = [bool]$t.WasPaused
+    Set-Busy 'Putting the profile state back...'
+    try {
+        Restore-ProfileDeviceState
+        # Anything we switched on that no profile state covers (e.g. no profile active) goes back off
+        if (-not $script:ActiveProfileName) {
+            foreach ($id in @($t.Enabled)) { Disable-PnpDevice -InstanceId $id -Confirm:$false -ErrorAction SilentlyContinue }
+        }
+    } finally { Clear-Busy 'Profile state restored.' }
+    Write-Log 'Test mode ended: profile state restored.'
+    Update-AllOnButton
+    Update-ManagerHeader
+    Request-DeviceScan $false
+}
+
 function Update-JoyActivateButton($Prof) {
     $ui = $script:UI
     $b = $ui.BtnJoyActivate
@@ -7643,10 +7807,11 @@ function Initialize-ManagerWindow {
 
     # ================= Controller Test tab =================
     $ui.JoyCombo = New-Object System.Windows.Forms.ComboBox
-    $ui.JoyCombo.DropDownStyle = 'DropDownList'; $ui.JoyCombo.Location = UiPt 12 13; $ui.JoyCombo.Size = UiSz 460 24
-    $ui.BtnJoyRefresh = New-UiButton 'Refresh list' 480 10 96 30
-    $ui.BtnJoyReset = New-UiButton 'Reset min/max' 582 10 116 30
-    $ui.BtnJoyRumble = New-UiButton 'Rumble test' 704 10 106 30
+    $ui.JoyCombo.DropDownStyle = 'DropDownList'; $ui.JoyCombo.Location = UiPt 12 13; $ui.JoyCombo.Size = UiSz 300 24
+    $ui.BtnJoyRefresh = New-UiButton 'Refresh list' 320 10 96 30
+    $ui.BtnJoyReset = New-UiButton 'Reset min/max' 422 10 116 30
+    $ui.BtnJoyRumble = New-UiButton 'Rumble test' 544 10 106 30
+    $ui.BtnJoyAllOn = New-UiButton 'Enable all controllers' 656 10 160 30
     $ui.JoyKeys = New-Object System.Windows.Forms.CheckBox
     $ui.JoyKeys.Text = 'Also list keyboard and mouse keys'; $ui.JoyKeys.Location = UiPt 822 15; $ui.JoyKeys.Size = UiSz 270 22
     $ui.JoyAll = New-Object System.Windows.Forms.CheckBox
@@ -7671,7 +7836,7 @@ function Initialize-ManagerWindow {
     $ui.JoyEvents.IntegralHeight = $false; $ui.JoyEvents.HorizontalScrollbar = $true; $ui.JoyEvents.Font = $ui.FontSmall
     $ui.BtnJoyClear = New-UiButton 'Clear' ($W - 12 - $evW) ($H - 40) 90 30 'Bottom,Right'
     $ui.BtnJoyCopy = New-UiButton 'Copy events' ($W - 12 - $evW + 96) ($H - 40) 110 30 'Bottom,Right'
-    $cTest.Controls.AddRange(@($ui.JoyCombo, $ui.BtnJoyRefresh, $ui.BtnJoyReset, $ui.BtnJoyRumble, $ui.JoyKeys, $ui.JoyAll, $ui.JoyProfile, $ui.BtnJoyActivate, $ui.BtnJoyReader, $ui.JoyReaderState, $jh, $ui.JoyPanel, $lje, $ui.JoyEvents, $ui.BtnJoyClear, $ui.BtnJoyCopy))
+    $cTest.Controls.AddRange(@($ui.JoyCombo, $ui.BtnJoyAllOn, $ui.BtnJoyRefresh, $ui.BtnJoyReset, $ui.BtnJoyRumble, $ui.JoyKeys, $ui.JoyAll, $ui.JoyProfile, $ui.BtnJoyActivate, $ui.BtnJoyReader, $ui.JoyReaderState, $jh, $ui.JoyPanel, $lje, $ui.JoyEvents, $ui.BtnJoyClear, $ui.BtnJoyCopy))
     if ($script:JoyAvailable) {
         $ui.JoyView = New-Object JoystickView
         $ui.JoyView.Dock = 'Top'; $ui.JoyView.Height = 400; $ui.JoyView.Font = $ui.Font
@@ -8378,6 +8543,10 @@ function Register-ManagerEvents {
     $ui.BtnJoyRefresh.Add_Click({
         Stop-JoyTest
         Start-JoyTest -Force
+    })
+    $ui.BtnJoyAllOn.Add_Click({
+        try { if ($script:AllOnTest) { Restore-AfterAllControllersTest } else { Enable-AllControllersForTest } }
+        catch { Write-Log "Enable all controllers failed: $($_.Exception.Message)"; Clear-Busy }
     })
     $ui.BtnJoyActivate.Add_Click({
         $prof = Get-JoyTargetProfile
