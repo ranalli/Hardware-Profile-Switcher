@@ -36,7 +36,7 @@
 #>
 
 # Bump this before publishing a new release: running copies compare it with the published script to detect updates.
-$script:AppVersion  = '6.4.8'
+$script:AppVersion  = '6.5.0'
 $script:AppName     = 'Controller Profile Monitor'
 # Published copy of this script, used by Check for Updates (and as the install source when run via irm | iex).
 $script:RepoScriptUrl = 'https://raw.githubusercontent.com/ranalli/Hardware-Profile-Switcher/refs/heads/main/ControllerProfileMonitor.ps1'
@@ -2101,6 +2101,101 @@ public static class DiProbe
     }
 }
 '@
+
+# ---------- USB tree (cfgmgr32): which controller, hub and port every device is plugged into ----------
+$script:UsbTreeOk = $false
+try {
+    Add-Type -Language CSharp -IgnoreWarnings -ErrorAction Stop -TypeDefinition @'
+using System;
+using System.Collections.Generic;
+using System.Runtime.InteropServices;
+using System.Text;
+
+public class DevNodeInfo
+{
+    public string Id;
+    public string ParentId;
+    public string Desc;
+    public string Friendly;
+    public string Location;
+    public string Service;
+    public int Depth;
+    public int Problem;
+}
+
+public static class DevTree
+{
+    [DllImport("cfgmgr32.dll", CharSet = CharSet.Unicode)] static extern int CM_Locate_DevNodeW(out uint dn, string id, uint flags);
+    [DllImport("cfgmgr32.dll")] static extern int CM_Get_Child(out uint child, uint dn, uint flags);
+    [DllImport("cfgmgr32.dll")] static extern int CM_Get_Sibling(out uint sib, uint dn, uint flags);
+    [DllImport("cfgmgr32.dll", CharSet = CharSet.Unicode)] static extern int CM_Get_Device_IDW(uint dn, StringBuilder buf, int len, uint flags);
+    [DllImport("cfgmgr32.dll", CharSet = CharSet.Unicode)] static extern int CM_Get_DevNode_Registry_PropertyW(uint dn, uint prop, IntPtr type, byte[] buf, ref uint len, uint flags);
+    [DllImport("cfgmgr32.dll")] static extern int CM_Get_DevNode_Status(out uint status, out uint problem, uint dn, uint flags);
+
+    static string Id(uint dn)
+    {
+        StringBuilder sb = new StringBuilder(512);
+        return CM_Get_Device_IDW(dn, sb, sb.Capacity, 0) == 0 ? sb.ToString() : "";
+    }
+
+    static string Prop(uint dn, uint prop)
+    {
+        uint len = 0;
+        CM_Get_DevNode_Registry_PropertyW(dn, prop, IntPtr.Zero, null, ref len, 0);
+        if (len == 0) return "";
+        byte[] buf = new byte[len];
+        if (CM_Get_DevNode_Registry_PropertyW(dn, prop, IntPtr.Zero, buf, ref len, 0) != 0) return "";
+        string s = Encoding.Unicode.GetString(buf, 0, (int)len);
+        int z = s.IndexOf('\0');
+        return z >= 0 ? s.Substring(0, z) : s;
+    }
+
+    // Every present device node in the system, parents before children
+    public static DevNodeInfo[] Walk()
+    {
+        List<DevNodeInfo> list = new List<DevNodeInfo>();
+        uint root;
+        if (CM_Locate_DevNodeW(out root, null, 0) != 0) return list.ToArray();
+        Stack<KeyValuePair<uint, int>> stack = new Stack<KeyValuePair<uint, int>>();
+        Dictionary<uint, string> ids = new Dictionary<uint, string>();
+        stack.Push(new KeyValuePair<uint, int>(root, 0));
+        Dictionary<uint, uint> parentOf = new Dictionary<uint, uint>();
+        while (stack.Count > 0 && list.Count < 20000)
+        {
+            KeyValuePair<uint, int> cur = stack.Pop();
+            uint dn = cur.Key;
+            DevNodeInfo n = new DevNodeInfo();
+            n.Id = Id(dn);
+            ids[dn] = n.Id;
+            uint p;
+            n.ParentId = parentOf.TryGetValue(dn, out p) && ids.ContainsKey(p) ? ids[p] : "";
+            n.Desc = Prop(dn, 0x1);       // CM_DRP_DEVICEDESC
+            n.Friendly = Prop(dn, 0xD);   // CM_DRP_FRIENDLYNAME
+            n.Location = Prop(dn, 0xE);   // CM_DRP_LOCATION_INFORMATION
+            n.Service = Prop(dn, 0x5);    // CM_DRP_SERVICE
+            n.Depth = cur.Value;
+            uint st, prob;
+            n.Problem = CM_Get_DevNode_Status(out st, out prob, dn, 0) == 0 ? (int)prob : -1;
+            list.Add(n);
+            // children, pushed in reverse so they come out in order
+            List<uint> kids = new List<uint>();
+            uint c;
+            if (CM_Get_Child(out c, dn, 0) == 0)
+            {
+                kids.Add(c);
+                uint s;
+                while (CM_Get_Sibling(out s, c, 0) == 0) { kids.Add(s); c = s; }
+            }
+            for (int i = kids.Count - 1; i >= 0; i--) { parentOf[kids[i]] = dn; stack.Push(new KeyValuePair<uint, int>(kids[i], cur.Value + 1)); }
+        }
+        return list.ToArray();
+    }
+}
+'@
+    $script:UsbTreeOk = $true
+} catch {
+    $script:UsbTreeError = $_.Exception.Message
+}
 
 # ---------- Paths & Logging ----------
 $baseDir = if ($script:SourceScriptPath) { Split-Path -Parent $script:SourceScriptPath } else { $script:AppDir }
@@ -6203,6 +6298,7 @@ function Request-DeviceScan([bool]$All = $false) {
         Fill-ControllerList
         Fill-DeviceList
         if ($script:UI.Tabs.SelectedTab -and $script:UI.Tabs.SelectedTab.Name -eq 'Ids') { Fill-JoyIdList }
+        if ($script:UI.Tabs.SelectedTab -and $script:UI.Tabs.SelectedTab.Name -eq 'Usb') { Fill-UsbTree }
     }
 }
 
@@ -7118,6 +7214,173 @@ function Invoke-JoyIdAction([scriptblock]$Action) {
     Refresh-JoyIds $true
 }
 
+# ---------- USB Ports tab ----------
+function Get-UsbNodeName($N) {
+    $name = if ($N.Friendly) { $N.Friendly } elseif ($N.Desc) { $N.Desc } else { $N.Id }
+    return ($name -replace '^@[^;]+;', '')
+}
+
+function Test-UsbHub($N) {
+    return ($N.Id -match '^USB\\ROOT_HUB' -or $N.Service -match '^(usbhub|usbhub3|USBHUB3)$' -or (Get-UsbNodeName $N) -match '(?i)\bhub\b')
+}
+
+function Get-UsbPortText($N) {
+    if ($N.Location -match 'Port_#0*(\d+)\.Hub_#0*(\d+)') { return "port $($Matches[1])" }
+    return ''
+}
+
+# Builds the USB part of the device tree: @{ Nodes = id -> node; Kids = id -> [ids]; Roots = [host controller ids] }
+function Get-UsbTree {
+    $all = @([DevTree]::Walk())
+    $byId = @{}
+    $kids = @{}
+    foreach ($n in $all) {
+        $byId[$n.Id] = $n
+        if ($n.ParentId) {
+            if (-not $kids.ContainsKey($n.ParentId)) { $kids[$n.ParentId] = [System.Collections.Generic.List[string]]::new() }
+            $kids[$n.ParentId].Add($n.Id)
+        }
+    }
+    $roots = @($all | Where-Object { $_.Id -match '^USB\\ROOT_HUB' } | ForEach-Object { $_.ParentId } | Where-Object { $_ } | Select-Object -Unique)
+    return @{ Nodes = $byId; Kids = $kids; Roots = $roots }
+}
+
+function Get-GameControllerIdSet {
+    $set = @{}
+    foreach ($g in @($script:DeviceCache | Where-Object { $_ -and $_.IsGameController })) { $set[([string]$g.InstanceId).ToUpperInvariant()] = $g }
+    return $set
+}
+
+# True if the node or anything below it is a game controller
+function Test-UsbBranchHasGame([hashtable]$Tree, [string]$Id, [hashtable]$Games, [hashtable]$Memo) {
+    if ($Memo.ContainsKey($Id)) { return $Memo[$Id] }
+    $hit = $Games.ContainsKey($Id.ToUpperInvariant())
+    if (-not $hit -and $Tree.Kids.ContainsKey($Id)) {
+        foreach ($k in $Tree.Kids[$Id]) { if (Test-UsbBranchHasGame $Tree $k $Games $Memo) { $hit = $true; break } }
+    }
+    $Memo[$Id] = $hit
+    return $hit
+}
+
+# Counts USB devices (not hubs, not interfaces) below a node
+function Get-UsbDeviceCount([hashtable]$Tree, [string]$Id) {
+    $count = 0
+    if (-not $Tree.Kids.ContainsKey($Id)) { return 0 }
+    foreach ($k in $Tree.Kids[$Id]) {
+        $n = $Tree.Nodes[$k]
+        if ($n.Id -like 'USB\*' -and $n.Id -notmatch '&MI_[0-9A-F]{2}\\' -and -not (Test-UsbHub $n)) { $count++ }
+        if ($n.Id -like 'USB\*') { $count += Get-UsbDeviceCount $Tree $k }
+    }
+    return $count
+}
+
+function Fill-UsbTree {
+    $ui = $script:UI
+    if (-not $ui -or -not $ui.UsbTree) { return }
+    if (-not $script:UsbTreeOk) { $ui.UsbSummary.Text = "The USB tree couldn't be loaded: $($script:UsbTreeError)"; return }
+    Set-Busy 'Reading the USB tree...'
+    try {
+        $tree = Get-UsbTree
+        $games = Get-GameControllerIdSet
+        $memo = @{}
+        $onlyGames = $ui.UsbOnlyGames.Checked
+        $details = $ui.UsbDetails.Checked
+        $tv = $ui.UsbTree
+        $tv.BeginUpdate()
+        $tv.Nodes.Clear()
+        $lines = [System.Collections.Generic.List[string]]::new()
+        $script:UsbTreeText = [System.Collections.Generic.List[string]]::new()
+        $script:UsbPaths = @{}
+
+        $addNode = $null
+        $addNode = {
+            param($ParentNodes, [string]$Id, [string[]]$Path, [int]$Indent)
+            $n = $tree.Nodes[$Id]
+            $isGame = $games.ContainsKey($Id.ToUpperInvariant())
+            $isHub = Test-UsbHub $n
+            $isUsb = $Id -like 'USB\*'
+            $isHid = $Id -like 'HID\*'
+            $isIface = ($Id -match '&MI_[0-9A-F]{2}\\')
+            $hasGame = Test-UsbBranchHasGame $tree $Id $games $memo
+            if ($onlyGames -and -not $hasGame) { return }
+            $show = $isGame -or $isHub -or ($isUsb -and (-not $isIface -or $details -or $hasGame)) -or ($details -and ($isHid -or $isUsb))
+            $name = Get-UsbNodeName $n
+            $port = Get-UsbPortText $n
+            $label = $name
+            if ($isHub -and $Id -notmatch '^USB\\ROOT_HUB') {
+                $c = Get-UsbDeviceCount $tree $Id
+                $label = "[HUB] $name  ($c device(s) below)"
+            } elseif ($Id -match '^USB\\ROOT_HUB') {
+                $label = "[ROOT HUB] $name"
+            } elseif ($isGame) {
+                $g = $games[$Id.ToUpperInvariant()]
+                $label = "[GAME CONTROLLER] $($g.ActualProductName)$(if ($g.Status -ne 'Enabled') { '  (disabled)' })"
+            }
+            if ($port) { $label += "   - $port" }
+            if ($n.Problem -gt 0 -and $n.Problem -ne 22) { $label += "   ! problem code $($n.Problem)" }
+            $here = $ParentNodes
+            $newPath = $Path
+            if ($show) {
+                $tn = New-Object System.Windows.Forms.TreeNode($label)
+                $tn.Tag = $Id
+                $tn.ToolTipText = "$Id`n$($n.Location)"
+                if ($isGame) { $tn.ForeColor = $script:Theme.Accent; $tn.BackColor = $script:Theme.AccentBg }
+                elseif ($isHub) { $tn.ForeColor = [System.Drawing.Color]::FromArgb(120, 80, 0) }
+                elseif ($n.Problem -eq 22) { $tn.ForeColor = $script:Theme.Muted }
+                [void]$ParentNodes.Add($tn)
+                if ($hasGame) { $tn.Expand() }
+                $here = $tn.Nodes
+                $script:UsbTreeText.Add((' ' * ($Indent * 2)) + $label)
+                $step = if ($isGame) { $null } elseif ($isHub -or ($isUsb -and -not $isIface)) { "$name$(if ($port) { " ($port)" })" } else { $null }
+                if ($step) { $newPath = @($Path) + @($step) }
+                if ($isGame) { $script:UsbPaths[$Id.ToUpperInvariant()] = @($Path) }
+                $Indent++
+            } elseif ($isGame) {
+                $script:UsbPaths[$Id.ToUpperInvariant()] = @($Path)
+            }
+            if ($tree.Kids.ContainsKey($Id)) {
+                foreach ($k in $tree.Kids[$Id]) { & $addNode $here $k $newPath $Indent }
+            }
+        }
+
+        $ctlNo = 0
+        foreach ($r in $tree.Roots) {
+            $ctlNo++
+            $rn = $tree.Nodes[$r]
+            $hasGame = Test-UsbBranchHasGame $tree $r $games $memo
+            if ($onlyGames -and -not $hasGame) { continue }
+            $devCount = Get-UsbDeviceCount $tree $r
+            $label = "[USB CONTROLLER $ctlNo] $(Get-UsbNodeName $rn)  ($devCount USB device(s))"
+            $tn = New-Object System.Windows.Forms.TreeNode($label)
+            $tn.Tag = $r; $tn.ForeColor = $script:Theme.Header
+            [void]$tv.Nodes.Add($tn)
+            $tn.Expand()
+            $script:UsbTreeText.Add($label)
+            foreach ($k in @($tree.Kids[$r])) { & $addNode $tn.Nodes $k @("USB controller $ctlNo") 1 }
+        }
+        $tv.EndUpdate()
+
+        # Summary: where each game controller is plugged in
+        foreach ($g in @($script:DeviceCache | Where-Object { $_ -and $_.IsGameController } | Sort-Object ActualProductName)) {
+            $p = $script:UsbPaths[([string]$g.InstanceId).ToUpperInvariant()]
+            if ($null -eq $p) { $lines.Add("$($g.ActualProductName): not found in the USB tree (not connected?)"); continue }
+            $hubs = @($p | Where-Object { $_ -match '(?i)hub' -and $_ -notmatch '(?i)root hub' })
+            $note = if ($hubs.Count) { "  [through $($hubs.Count) hub(s)]" } else { '  [direct]' }
+            $lines.Add("$($g.ActualProductName)$(if ($g.Status -ne 'Enabled') { ' (disabled)' }): $($p -join ' > ')$note")
+        }
+        $total = 0; foreach ($r in $tree.Roots) { $total += Get-UsbDeviceCount $tree $r }
+        $lines.Insert(0, "$($tree.Roots.Count) USB controller(s), $total USB device(s) connected in total.")
+        $ui.UsbSummary.Text = $lines -join "`r`n"
+        Write-Log "USB tree read: $($tree.Roots.Count) controller(s), $total device(s)." 'Debug'
+    } catch {
+        $ui.UsbSummary.Text = "Couldn't read the USB tree: $($_.Exception.Message)"
+        Write-Log "USB tree error: $($_.Exception.Message)"
+    } finally {
+        try { $ui.UsbTree.EndUpdate() } catch { }
+        Clear-Busy 'USB tree updated.'
+    }
+}
+
 # ---------- Log tab ----------
 function Refresh-LogView {
     $ui = $script:UI
@@ -7825,11 +8088,12 @@ function Initialize-ManagerWindow {
     $pgDev  = New-Object System.Windows.Forms.TabPage('Devices');         $pgDev.Name = 'Devices'
     $pgTest = New-Object System.Windows.Forms.TabPage('Controller Test'); $pgTest.Name = 'Test'
     $pgIds  = New-Object System.Windows.Forms.TabPage('Joystick IDs');    $pgIds.Name = 'Ids'
+    $pgUsb  = New-Object System.Windows.Forms.TabPage('USB Ports');       $pgUsb.Name = 'Usb'
     $pgAud  = New-Object System.Windows.Forms.TabPage('Audio');           $pgAud.Name = 'Audio'
     $pgMic  = New-Object System.Windows.Forms.TabPage('Mic Hotkeys');     $pgMic.Name = 'Mic'
     $pgTw   = New-Object System.Windows.Forms.TabPage('Tweaks');          $pgTw.Name = 'Tweaks'
     $pgLog  = New-Object System.Windows.Forms.TabPage('Log');             $pgLog.Name = 'Log'
-    foreach ($pg in @($pgDash, $pgProf, $pgDev, $pgTest, $pgIds, $pgAud, $pgMic, $pgTw, $pgLog)) { $pg.UseVisualStyleBackColor = $true; [void]$tabs.TabPages.Add($pg) }
+    foreach ($pg in @($pgDash, $pgProf, $pgDev, $pgTest, $pgIds, $pgUsb, $pgAud, $pgMic, $pgTw, $pgLog)) { $pg.UseVisualStyleBackColor = $true; [void]$tabs.TabPages.Add($pg) }
 
     $f.Controls.Add($tabs); $f.Controls.Add($strip); $f.Controls.Add($hdr)
     $tabs.BringToFront()
@@ -7841,6 +8105,7 @@ function Initialize-ManagerWindow {
     $cMic = New-UiCanvas $W $H;  $cTw = New-UiCanvas $W $H;  $cLog = New-UiCanvas $W $H
     $cTest = New-UiCanvas $W $H
     $cIds = New-UiCanvas $W $H
+    $cUsb = New-UiCanvas $W $H
     $cDash = New-UiCanvas $W $H
 
     # ================= Dashboard tab =================
@@ -8156,8 +8421,29 @@ function Initialize-ManagerWindow {
     $cIds.Controls.AddRange(@($ih, $ui.IdList, $ui.IdProblems, $ui.IdShowEmpty, $ui.IdUserNote, $ui.BtnIdRefresh, $lmv, $ui.IdMoveTo, $ui.BtnIdMove, $ui.BtnIdClear, $ui.BtnIdReset, $ui.BtnIdDiag, $ui.BtnIdResetAll, $ui.BtnIdFix, $lr, $ui.BtnIdReconnect, $ui.BtnIdRebuild, $ui.BtnIdGhosts, $ui.BtnIdUnplug, $ui.BtnIdRestore, $ui.BtnIdBackups, $ui.BtnIdJoyCpl, $ui.IdTips))
     $ui.IdList.Size = UiSz ($W - 24) ($H - 260 - 48 - 8)
 
+    # ================= USB Ports tab =================
+    $uh = New-UiLabel "Every USB controller, hub and port, with game controllers highlighted. Too many devices on one controller, or controllers behind several hubs, can make Windows drop devices. Hover over an entry to see its device ID and location." 12 8 ($W - 24) 36 'Top,Left,Right'
+    $ui.BtnUsbRefresh = New-UiButton 'Refresh' 12 48 100 30
+    $ui.UsbOnlyGames = New-Object System.Windows.Forms.CheckBox
+    $ui.UsbOnlyGames.Text = 'Only branches with game controllers'; $ui.UsbOnlyGames.Location = UiPt 124 52; $ui.UsbOnlyGames.Size = UiSz 260 24
+    $ui.UsbDetails = New-Object System.Windows.Forms.CheckBox
+    $ui.UsbDetails.Text = 'Show interfaces and HID details'; $ui.UsbDetails.Location = UiPt 390 52; $ui.UsbDetails.Size = UiSz 240 24
+    $ui.BtnUsbExpand = New-UiButton 'Expand all' 640 48 100 30
+    $ui.BtnUsbCollapse = New-UiButton 'Collapse' 746 48 90 30
+    $ui.BtnUsbCopy = New-UiButton 'Copy as text' ($W - 132) 48 120 30 'Top,Right'
+    $ui.UsbTree = New-Object System.Windows.Forms.TreeView
+    $ui.UsbTree.Location = UiPt 12 86; $ui.UsbTree.Size = UiSz ($W - 24) ($H - 86 - 150); $ui.UsbTree.Anchor = 'Top,Bottom,Left,Right'
+    $ui.UsbTree.ShowNodeToolTips = $true; $ui.UsbTree.HideSelection = $false; $ui.UsbTree.Font = $ui.Font
+    $lus = New-UiLabel 'Where each game controller is plugged in:' 12 ($H - 142) 400 20 'Bottom,Left'
+    $lus.Font = $ui.FontBold
+    $ui.UsbSummary = New-Object System.Windows.Forms.TextBox
+    $ui.UsbSummary.Multiline = $true; $ui.UsbSummary.ReadOnly = $true; $ui.UsbSummary.ScrollBars = 'Vertical'; $ui.UsbSummary.WordWrap = $true
+    $ui.UsbSummary.Location = UiPt 12 ($H - 118); $ui.UsbSummary.Size = UiSz ($W - 24) 106; $ui.UsbSummary.Anchor = 'Bottom,Left,Right'
+    $ui.UsbSummary.Font = New-Object System.Drawing.Font('Consolas', 9); $ui.UsbSummary.BackColor = [System.Drawing.Color]::White
+    $cUsb.Controls.AddRange(@($uh, $ui.BtnUsbRefresh, $ui.UsbOnlyGames, $ui.UsbDetails, $ui.BtnUsbExpand, $ui.BtnUsbCollapse, $ui.BtnUsbCopy, $ui.UsbTree, $lus, $ui.UsbSummary))
+
     # Dock every canvas into its page now that all controls are placed
-    foreach ($pair in @(@($pgDash, $cDash), @($pgProf, $cProf), @($pgDev, $cDev), @($pgTest, $cTest), @($pgIds, $cIds), @($pgAud, $cAud), @($pgMic, $cMic), @($pgTw, $cTw), @($pgLog, $cLog), @($pc, $cPc), @($pau, $cPau), @($pp, $cPp))) {
+    foreach ($pair in @(@($pgDash, $cDash), @($pgProf, $cProf), @($pgDev, $cDev), @($pgTest, $cTest), @($pgIds, $cIds), @($pgUsb, $cUsb), @($pgAud, $cAud), @($pgMic, $cMic), @($pgTw, $cTw), @($pgLog, $cLog), @($pc, $cPc), @($pau, $cPau), @($pp, $cPp))) {
         Attach-UiCanvas $pair[0] $pair[1]
     }
 
@@ -8357,6 +8643,19 @@ function Edit-ProfileMic($ProfileObj) {
 function Register-ManagerEvents {
     $ui = $script:UI
 
+    # ----- USB Ports tab -----
+    $ui.BtnUsbRefresh.Add_Click({ if ($null -eq $script:DeviceCache) { Request-DeviceScan $false } else { Fill-UsbTree } })
+    $ui.UsbOnlyGames.Add_CheckedChanged({ Fill-UsbTree })
+    $ui.UsbDetails.Add_CheckedChanged({ Fill-UsbTree })
+    $ui.BtnUsbExpand.Add_Click({ $script:UI.UsbTree.ExpandAll() })
+    $ui.BtnUsbCollapse.Add_Click({ $script:UI.UsbTree.CollapseAll() })
+    $ui.BtnUsbCopy.Add_Click({
+        $t = @($script:UsbTreeText) -join "`r`n"
+        $t += "`r`n`r`n" + $script:UI.UsbSummary.Text
+        if ($t.Trim()) { [System.Windows.Forms.Clipboard]::SetText($t); $script:UI.StatusText.Text = 'USB tree copied to the clipboard.' }
+    })
+
+
     # ----- Joystick IDs tab -----
     $ui.IdList.Add_SelectedIndexChanged({
         Update-JoyIdButtons
@@ -8435,6 +8734,7 @@ function Register-ManagerEvents {
         switch ($name) {
             'Dashboard' { Fill-DashProfileCombo; Update-Dashboard }
             'Devices' { if ($null -eq $script:DeviceCache) { Request-DeviceScan $script:UI.DevAllHid.Checked } else { Fill-DeviceList } }
+            'Usb'     { if ($null -eq $script:DeviceCache) { if (-not $script:UI.ScanRunning) { Request-DeviceScan $false } } else { Fill-UsbTree } }
             'Ids'     {
                 if ($null -eq $script:DeviceCache) { if (-not $script:UI.ScanRunning) { Request-DeviceScan $false } } else { Fill-JoyIdList }
                 if (-not $script:UI.IdUserChecked) {
