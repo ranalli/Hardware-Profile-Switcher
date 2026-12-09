@@ -36,7 +36,7 @@
 #>
 
 # Bump this before publishing a new release: running copies compare it with the published script to detect updates.
-$script:AppVersion  = '6.5.2'
+$script:AppVersion  = '6.5.3'
 $script:AppName     = 'Controller Profile Monitor'
 # Published copy of this script, used by Check for Updates (and as the install source when run via irm | iex).
 $script:RepoScriptUrl = 'https://raw.githubusercontent.com/ranalli/Hardware-Profile-Switcher/refs/heads/main/ControllerProfileMonitor.ps1'
@@ -7394,6 +7394,18 @@ function Fill-UsbTree {
         }
         $total = 0; foreach ($r in $tree.Roots) { $total += Get-UsbDeviceCount $tree $r }
         $lines.Insert(0, "$($tree.Roots.Count) USB controller(s), $total USB device(s) connected in total.")
+        # Per controller: how busy it is and which game controllers sit on it (pick a quiet one for problem devices)
+        $ctl = 0
+        $perCtl = @()
+        foreach ($r in $tree.Roots) {
+            $ctl++
+            $cnt = Get-UsbDeviceCount $tree $r
+            $onIt = @($script:DeviceCache | Where-Object { $_ -and $_.IsGameController -and $script:UsbPaths[([string]$_.InstanceId).ToUpperInvariant()] -and $script:UsbPaths[([string]$_.InstanceId).ToUpperInvariant()][0] -eq "USB controller $ctl" } | ForEach-Object { $_.ActualProductName })
+            $busy = if ($cnt -ge 12) { '  << busy' } elseif ($cnt -le 2) { '  << quiet: good for a problem device' } else { '' }
+            $perCtl += "  USB controller $($ctl): $cnt device(s)$(if ($onIt.Count) { "; game controllers: $($onIt -join ', ')" })$busy"
+        }
+        $lines.Insert(1, ($perCtl -join "`r`n"))
+        $lines.Insert(2, '')
         $ui.UsbSummary.Text = $lines -join "`r`n"
         Write-Log "USB tree read: $($tree.Roots.Count) controller(s), $total device(s)." 'Debug'
     } catch {
