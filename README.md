@@ -2,7 +2,7 @@
 
 A lightweight Windows system tray utility that automatically manages custom HID game controller profiles (such as VIRPIL, Simucube, or Heusinkveld setups), companion apps (such as **JoyToKey**, **SimHub**, or **VoiceAttack**), Windows default audio devices, and microphone hotkeys based on which trigger executables are running.
 
-**Current version: 6.8.2**
+**Current version: 6.9.2**
 
 ## Features
 
@@ -215,6 +215,27 @@ Pick a controller from the list on the **Controller Test** tab (or select one on
 - The reader starts automatically the first time you open the tab and keeps running while you switch tabs (so controllers aren't detected again each time). **Stop reader** turns it off and it stays off, even when you come back to the tab, until you click **Start reader**. It also stops when you close the manager window.
 - Controllers that the active profile has disabled won't appear. Activate a profile that uses them, or enable them on the Devices tab.
 - Keyboard and mouse keys are only collected while that option is ticked and the tab is open, and they're never saved.
+
+### Tooltips
+
+Hover over any tab, button, checkbox, list or drop-down, in the manager window or in Settings, to see what it does.
+
+### Extra interfaces of game controllers
+
+Some controllers expose more than one HID interface under the same VID/PID: for example, an Apex dash has a joystick interface plus a vendor-defined interface for its lights and display. The Devices tab always lists these extra interfaces, indented under the controller's name, with Type **Extra interface**. You don't need **Show all USB HID devices** to see them, and they can be enabled or disabled like any other device. They don't appear in a profile's controller list unless that list's own **Show all USB HID devices** box is ticked.
+
+### What keeps the PC awake
+
+On the **Devices** tab, click **What keeps the PC awake? (10 s)** and leave the keyboard, mouse and controllers alone for 10 seconds. The **Keeps PC awake** column then shows, for each device:
+
+- **INPUT: … keeps the PC awake:** a keyboard or mouse sent input during the 10 seconds. This counts as user activity, so the PC won't sleep. A drifting mouse sensor or a stuck key is a common cause.
+- **Input: … reports:** a game controller or other HID device sent data, such as a noisy axis. Controller input on its own doesn't stop Windows sleeping.
+- **Power request (…):** the device's driver is asking Windows to stay awake, for example a USB audio device while a sound stream is open. This comes from `powercfg /requests`.
+- **Can wake the PC from sleep:** the device is allowed to wake the PC. Turn this off in Device Manager (device → Power Management) if it's waking the PC unexpectedly.
+
+The note under the list says when Windows last counted user input. It also lists any keyboard or mouse input sent by **programs**, such as JoyToKey, Steam Input or macro tools, which also keeps the PC awake, and any other stay-awake requests from programs or services.
+
+The check turns on **Show all USB HID devices**, which also lists keyboards and mice. They're shown for information only: the app never disables them and they can't be added to a profile. The controller reader on the Controller Test tab pauses during the check and restarts the next time you open that tab.
 
 ### Joystick IDs
 
