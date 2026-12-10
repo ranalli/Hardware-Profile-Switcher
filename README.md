@@ -4,6 +4,25 @@ A lightweight Windows system tray utility that automatically manages custom HID 
 
 **Current version: 6.9.2**
 
+## Quick Start
+
+### Option 1: Run directly from PowerShell
+```powershell
+Start-Process powershell -WindowStyle Hidden -ArgumentList '-NoProfile -ExecutionPolicy Bypass -Command "irm ''https://raw.githubusercontent.com/ranalli/Hardware-Profile-Switcher/refs/heads/main/ControllerProfileMonitor.ps1'' | iex"'
+```
+Accept the UAC prompt. Avoid launching this through `Win + R`, which is more likely to trigger antivirus warnings.
+
+### Option 2: Local script (antivirus-friendly)
+```powershell
+$dir = Join-Path $env:LOCALAPPDATA 'SCMonitor'
+New-Item -ItemType Directory -Path $dir -Force | Out-Null
+$ps1 = Join-Path $dir 'ControllerProfileMonitor.ps1'
+Invoke-RestMethod 'https://raw.githubusercontent.com/ranalli/Hardware-Profile-Switcher/refs/heads/main/ControllerProfileMonitor.ps1' -OutFile $ps1
+Start-Process powershell -ArgumentList "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$ps1`""
+```
+
+You can also download the `.ps1` manually and run it with the same `-File` command.
+
 ## Features
 
 - **Joystick IDs (new in 6.3):** Checks each of Windows' 16 game controller IDs and shows which ones games can actually use. It finds broken, leftover and duplicate IDs and connected controllers with no ID. One click fixes them. You can also move or swap IDs, rebuild the whole list, reset Windows' cached controller data, and remove ghost devices. Every change is backed up first.
@@ -25,25 +44,6 @@ A lightweight Windows system tray utility that automatically manages custom HID 
 - **Auto-elevation and stealth:** Requests Administrator privileges automatically (required for PnP device control and the scheduled task) and hides the PowerShell console.
 - **Persistent startup:** Registers an elevated Scheduled Task (`ControllerProfileMonitor`) that starts the app at logon without a UAC prompt.
 - **Safety:** Enforces single-instance execution. On exit it returns to the idle state and unmutes any inputs it was controlling (see [How It Works](#how-it-works)).
-
-## Quick Start
-
-### Option 1: Run directly from PowerShell
-```powershell
-Start-Process powershell -WindowStyle Hidden -ArgumentList '-NoProfile -ExecutionPolicy Bypass -Command "irm ''https://raw.githubusercontent.com/ranalli/Hardware-Profile-Switcher/refs/heads/main/ControllerProfileMonitor.ps1'' | iex"'
-```
-Accept the UAC prompt. Avoid launching this through `Win + R`, which is more likely to trigger antivirus warnings.
-
-### Option 2: Local script (antivirus-friendly)
-```powershell
-$dir = Join-Path $env:LOCALAPPDATA 'SCMonitor'
-New-Item -ItemType Directory -Path $dir -Force | Out-Null
-$ps1 = Join-Path $dir 'ControllerProfileMonitor.ps1'
-Invoke-RestMethod 'https://raw.githubusercontent.com/ranalli/Hardware-Profile-Switcher/refs/heads/main/ControllerProfileMonitor.ps1' -OutFile $ps1
-Start-Process powershell -ArgumentList "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$ps1`""
-```
-
-You can also download the `.ps1` manually and run it with the same `-File` command.
 
 ### First run
 
