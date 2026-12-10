@@ -36,7 +36,7 @@
 #>
 
 # Bump this before publishing a new release: running copies compare it with the published script to detect updates.
-$script:AppVersion  = '6.9.2'
+$script:AppVersion  = '6.9.4'
 $script:AppName     = 'Controller Profile Monitor'
 # Published copy of this script, used by Check for Updates (and as the install source when run via irm | iex).
 $script:RepoScriptUrl = 'https://raw.githubusercontent.com/ranalli/Hardware-Profile-Switcher/refs/heads/main/ControllerProfileMonitor.ps1'
@@ -3376,6 +3376,23 @@ function Show-RemoveItemsDialog([string]$Title, [string]$PromptText, [string[]]$
 }
 
 # ---------- Audio Device Picker ----------
+# Audio names without Windows' "2- ", "3- " numbering, which changes when a USB audio device moves port or is reinstalled
+function Get-AudioNameKey([string]$Name) {
+    if (-not $Name) { return '' }
+    return (($Name -replace '\(\d+-\s*', '(' -replace '^\d+-\s*', '') -replace '\s+', ' ').Trim().ToLowerInvariant()
+}
+
+# Finds the connected endpoint for a saved device: same ID, or else the one device with the same name
+function Find-AudioEndpoint($Endpoints, [string]$Id, [string]$Name) {
+    $byId = @($Endpoints | Where-Object { $_.Id -eq $Id })
+    if ($byId.Count) { return $byId[0] }
+    $key = Get-AudioNameKey $Name
+    if (-not $key) { return $null }
+    $byName = @($Endpoints | Where-Object { (Get-AudioNameKey ([string]$_.Name)) -eq $key })
+    if ($byName.Count -eq 1) { return $byName[0] }
+    return $null
+}
+
 function Initialize-AudioCombo($Combo, $Endpoints, [string]$NoneLabel, [string]$CurrentId, [string]$CurrentName) {
     $ids = [System.Collections.ArrayList]::new()
     [void]$Combo.Items.Add($NoneLabel)
@@ -3388,6 +3405,11 @@ function Initialize-AudioCombo($Combo, $Endpoints, [string]$NoneLabel, [string]$
     $selected = 0
     if ($CurrentId) {
         $found = $ids.IndexOf($CurrentId)
+        if ($found -lt 0) {
+            # Same device under a new ID (moved port / reinstalled): select it by name
+            $match = Find-AudioEndpoint $Endpoints $CurrentId $CurrentName
+            if ($match) { $found = $ids.IndexOf([string]$match.Id) }
+        }
         if ($found -lt 0) {
             # Previously saved device that is currently unplugged / disabled: keep it selectable
             $label = if ($CurrentName) { $CurrentName } else { $CurrentId }
@@ -4109,11 +4131,27 @@ function Resolve-AudioTarget([bool]$Capture, $ProfileObj) {
     }
 
     $active = @([AudioSwitcher]::GetEndpoints($Capture))
+    $kind = if ($Capture) { 'input' } else { 'output' }
     foreach ($c in $candidates) {
         if (-not $c.Id) { continue }
         if ($active | Where-Object { $_.Id -eq $c.Id }) { return $c }
-        Write-Log "Audio device '$($c.Name)' ($($c.Source)) is not available right now; trying next option." 'Debug'
+        # Windows gives a USB audio device a new ID (and a "2- " name) when it moves port or is reinstalled
+        $match = Find-AudioEndpoint $active $c.Id $c.Name
+        if ($match) {
+            Write-Log "Audio $kind '$($c.Name)' ($($c.Source)) has a new Windows ID; using '$($match.Name)' and updating the saved setting."
+            if ($c.Source -like 'profile*' -and $ProfileObj) {
+                if ($Capture) { $ProfileObj.AudioInputId = [string]$match.Id; $ProfileObj.AudioInputName = [string]$match.Name }
+                else { $ProfileObj.AudioOutputId = [string]$match.Id; $ProfileObj.AudioOutputName = [string]$match.Name }
+            } else {
+                if ($Capture) { $script:DefaultAudio.InputId = [string]$match.Id; $script:DefaultAudio.InputName = [string]$match.Name }
+                else { $script:DefaultAudio.OutputId = [string]$match.Id; $script:DefaultAudio.OutputName = [string]$match.Name }
+            }
+            try { Save-Config } catch { }
+            return [pscustomobject]@{ Id = [string]$match.Id; Name = [string]$match.Name; Source = $c.Source }
+        }
+        Write-Log "Audio $kind '$($c.Name)' ($($c.Source)) isn't connected; trying the next option."
     }
+    Write-Log "Audio $kind left unchanged: none of the chosen devices is connected." 'Debug'
     return $null
 }
 
@@ -6752,6 +6790,9 @@ function New-UiCanvas([int]$W, [int]$H) {
 }
 
 function Attach-UiCanvas($Page, $Canvas) {
+    # If the window (or a page inside it) ends up smaller than the design size, show scrollbars rather than cut controls off
+    $Canvas.AutoScrollMinSize = $Canvas.Size
+    $Canvas.AutoScroll = $true
     $Canvas.Dock = 'Fill'
     $Page.Controls.Add($Canvas)
     $Canvas.BringToFront()
@@ -9132,6 +9173,7 @@ function Initialize-ManagerWindow {
     # ----- Triggers & Apps page -----
     $tbl = New-Object System.Windows.Forms.TableLayoutPanel
     $tbl.Dock = 'Fill'; $tbl.ColumnCount = 3; $tbl.RowCount = 1; $tbl.Padding = New-Object System.Windows.Forms.Padding(4)
+    $pa.AutoScroll = $true; $tbl.MinimumSize = UiSz 760 300
     for ($i = 0; $i -lt 3; $i++) { [void]$tbl.ColumnStyles.Add((New-Object System.Windows.Forms.ColumnStyle([System.Windows.Forms.SizeType]::Percent, 33.33))) }
     [void]$tbl.RowStyles.Add((New-Object System.Windows.Forms.RowStyle([System.Windows.Forms.SizeType]::Percent, 100)))
     $g1 = New-PathGroup 'Trigger programs' 'The profile turns on while any of these programs is running.' 'Trig'
@@ -9154,7 +9196,7 @@ function Initialize-ManagerWindow {
     $ui.PAudIn = New-Object System.Windows.Forms.ComboBox
     $ui.PAudIn.DropDownStyle = 'DropDownList'; $ui.PAudIn.Location = UiPt 160 61; $ui.PAudIn.Size = UiSz ($PW - 220) 24; $ui.PAudIn.Anchor = 'Top,Left,Right'
     $ui.BtnPAudRefresh = New-UiButton 'Refresh devices' 160 100 130 30
-    $ui.BtnPAudSave = New-UiButton 'Save audio' ($PW - 186) 100 140 30 'Top,Right' $true
+    $ui.BtnPAudSave = New-UiButton 'Save audio' 300 100 130 30 'Top,Left' $true
     $la3 = New-UiLabel "'(Use main default)' falls back to the main default set on the Audio tab." 16 140 ($PW - 60) 20
     $la3.ForeColor = $script:Theme.Muted
     $gbA.Controls.AddRange(@($la1, $ui.PAudOut, $la2, $ui.PAudIn, $ui.BtnPAudRefresh, $ui.BtnPAudSave, $la3))
