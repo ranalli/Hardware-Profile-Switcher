@@ -36,7 +36,7 @@
 #>
 
 # Bump this before publishing a new release: running copies compare it with the published script to detect updates.
-$script:AppVersion  = '6.8.2'
+$script:AppVersion  = '6.9.0'
 $script:AppName     = 'Controller Profile Monitor'
 # Published copy of this script, used by Check for Updates (and as the install source when run via irm | iex).
 $script:RepoScriptUrl = 'https://raw.githubusercontent.com/ranalli/Hardware-Profile-Switcher/refs/heads/main/ControllerProfileMonitor.ps1'
@@ -2347,6 +2347,107 @@ try {
 $script:LastFullPoll = [DateTime]::MinValue
 $script:PollHeartbeatSec = 15
 
+# ---------- Input activity watcher (raw input from every keyboard, mouse, controller and media-key device) ----------
+$script:InputActivitySource = @'
+using System;
+using System.Collections.Generic;
+using System.Runtime.InteropServices;
+using System.Text;
+using System.Windows.Forms;
+
+public class InputActivity : NativeWindow
+{
+    [StructLayout(LayoutKind.Sequential)] struct RAWINPUTDEVICE { public ushort usUsagePage; public ushort usUsage; public uint dwFlags; public IntPtr hwndTarget; }
+    [StructLayout(LayoutKind.Sequential)] struct RAWINPUTHEADER { public uint dwType; public uint dwSize; public IntPtr hDevice; public IntPtr wParam; }
+    [StructLayout(LayoutKind.Sequential)] struct LASTINPUTINFO { public uint cbSize; public uint dwTime; }
+
+    [DllImport("user32.dll", SetLastError = true)] static extern bool RegisterRawInputDevices(RAWINPUTDEVICE[] devices, uint count, uint size);
+    [DllImport("user32.dll")] static extern uint GetRawInputData(IntPtr hRawInput, uint command, out RAWINPUTHEADER data, ref uint size, uint headerSize);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern uint GetRawInputDeviceInfo(IntPtr hDevice, uint command, StringBuilder data, ref uint size);
+    [DllImport("user32.dll")] static extern bool GetLastInputInfo(ref LASTINPUTINFO info);
+
+    static readonly ushort[,] Usages = { { 1, 1 }, { 1, 2 }, { 1, 4 }, { 1, 5 }, { 1, 6 }, { 1, 7 }, { 1, 8 }, { 0x0C, 1 } };
+    readonly Dictionary<IntPtr, string> names = new Dictionary<IntPtr, string>();
+    readonly Dictionary<string, int> counts = new Dictionary<string, int>();
+    readonly Dictionary<string, int> lastTick = new Dictionary<string, int>();
+    readonly Dictionary<string, uint> types = new Dictionary<string, uint>();
+    public string LastError = "";
+
+    public bool Start()
+    {
+        CreateHandle(new CreateParams());
+        int n = Usages.GetLength(0);
+        RAWINPUTDEVICE[] devs = new RAWINPUTDEVICE[n];
+        for (int i = 0; i < n; i++) { devs[i].usUsagePage = Usages[i, 0]; devs[i].usUsage = Usages[i, 1]; devs[i].dwFlags = 0x100; devs[i].hwndTarget = Handle; }
+        if (!RegisterRawInputDevices(devs, (uint)n, (uint)Marshal.SizeOf(typeof(RAWINPUTDEVICE)))) { LastError = "RegisterRawInputDevices failed: " + Marshal.GetLastWin32Error(); return false; }
+        return true;
+    }
+
+    public void Stop()
+    {
+        int n = Usages.GetLength(0);
+        RAWINPUTDEVICE[] devs = new RAWINPUTDEVICE[n];
+        for (int i = 0; i < n; i++) { devs[i].usUsagePage = Usages[i, 0]; devs[i].usUsage = Usages[i, 1]; devs[i].dwFlags = 0x1; devs[i].hwndTarget = IntPtr.Zero; }
+        RegisterRawInputDevices(devs, (uint)n, (uint)Marshal.SizeOf(typeof(RAWINPUTDEVICE)));
+        if (Handle != IntPtr.Zero) DestroyHandle();
+    }
+
+    string NameOf(IntPtr h)
+    {
+        if (h == IntPtr.Zero) return "";   // injected by software (SendInput): JoyToKey, Steam Input, macro tools...
+        string s;
+        if (names.TryGetValue(h, out s)) return s;
+        uint size = 0;
+        GetRawInputDeviceInfo(h, 0x20000007, null, ref size);
+        StringBuilder sb = new StringBuilder((int)size + 2);
+        GetRawInputDeviceInfo(h, 0x20000007, sb, ref size);
+        s = sb.ToString();
+        names[h] = s;
+        return s;
+    }
+
+    protected override void WndProc(ref Message m)
+    {
+        if (m.Msg == 0x00FF)
+        {
+            RAWINPUTHEADER hdr;
+            uint size = (uint)Marshal.SizeOf(typeof(RAWINPUTHEADER));
+            if (GetRawInputData(m.LParam, 0x10000005, out hdr, ref size, (uint)Marshal.SizeOf(typeof(RAWINPUTHEADER))) != unchecked((uint)-1))
+            {
+                string key = NameOf(hdr.hDevice);
+                int c;
+                counts.TryGetValue(key, out c);
+                counts[key] = c + 1;
+                lastTick[key] = Environment.TickCount;
+                types[key] = hdr.dwType;
+            }
+        }
+        base.WndProc(ref m);
+    }
+
+    // "type|count|msAgo|devicePath" (type 0 = mouse, 1 = keyboard, 2 = other HID; empty path = input from software)
+    public string[] Results()
+    {
+        List<string> list = new List<string>();
+        int now = Environment.TickCount;
+        foreach (KeyValuePair<string, int> kv in counts)
+            list.Add(types[kv.Key] + "|" + kv.Value + "|" + (now - lastTick[kv.Key]) + "|" + kv.Key);
+        return list.ToArray();
+    }
+
+    // Milliseconds since Windows last counted user input (what the sleep timer uses)
+    public static long IdleMs()
+    {
+        LASTINPUTINFO li = new LASTINPUTINFO();
+        li.cbSize = (uint)Marshal.SizeOf(typeof(LASTINPUTINFO));
+        if (!GetLastInputInfo(ref li)) return -1;
+        return (long)(uint)(Environment.TickCount - (int)li.dwTime);
+    }
+}
+'@
+$script:InputActivityOk = $false
+try { [void](Import-CachedType 'InputActivity' $script:InputActivitySource @('System.Windows.Forms') 'InputActivity'); $script:InputActivityOk = $true } catch { $script:InputActivityError = $_.Exception.Message }
+
 # ---------- Paths & Logging ----------
 $baseDir = if ($script:SourceScriptPath) { Split-Path -Parent $script:SourceScriptPath } else { $script:AppDir }
 $script:BaseIconPng = Join-Path $baseDir 'sc.png'
@@ -3053,7 +3154,11 @@ function Get-AvailableGameControllers([switch]$All) {
     $devices = Get-PnpDevice -PresentOnly -Class HIDClass -ErrorAction SilentlyContinue | Where-Object {
         $_.FriendlyName -like '*game controller*' -or $_.HardwareID -match 'HID_DEVICE_SYSTEM_GAME' -or
         ($All -and $_.InstanceId -match '^HID\\VID_[0-9A-F]{4}&PID_[0-9A-F]{4}')
-    } | ForEach-Object {
+    }
+    if ($All) {
+        $devices = @($devices) + @(Get-PnpDevice -PresentOnly -Class Keyboard, Mouse -ErrorAction SilentlyContinue | Where-Object { $_.InstanceId -match '^HID\\' })
+    }
+    $devices = $devices | ForEach-Object {
         $busDesc = (Get-PnpDeviceProperty -InstanceId $_.InstanceId -KeyName 'DEVPKEY_Device_BusReportedDeviceDesc' -ErrorAction SilentlyContinue).Data
         $parentId = (Get-PnpDeviceProperty -InstanceId $_.InstanceId -KeyName 'DEVPKEY_Device_Parent' -ErrorAction SilentlyContinue).Data
         $parentBusDesc = if ($parentId) {
@@ -3075,6 +3180,7 @@ function Get-AvailableGameControllers([switch]$All) {
             Status            = (Get-DeviceDisplayStatus $_)
             VidPid            = [string]$vidPid
             IsGameController  = [bool]($_.FriendlyName -like '*game controller*' -or $_.HardwareID -match 'HID_DEVICE_SYSTEM_GAME')
+            Kind              = $(if ($_.Class -eq 'Keyboard') { 'Keyboard' } elseif ($_.Class -eq 'Mouse') { 'Mouse' } elseif ($_.FriendlyName -like '*game controller*' -or $_.HardwareID -match 'HID_DEVICE_SYSTEM_GAME') { 'Game controller' } else { 'HID device' })
         }
     }
 
@@ -6875,6 +6981,7 @@ function Fill-ControllerList([switch]$FromProfile) {
             $id = [string]$d.InstanceId
             if ($added.ContainsKey($id)) { continue }
             if (-not $ui.CtlAllHid.Checked -and -not $d.IsGameController) { continue }
+            if ($d.Kind -in @('Keyboard', 'Mouse')) { continue }   # never let a profile disable a keyboard or mouse
             $rows += ,@($id, $false); $added[$id] = $true
         }
         foreach ($r in $rows) {
@@ -6946,6 +7053,155 @@ function Save-ControllerPage {
 }
 
 # ---------- Devices tab ----------
+# ---------- What keeps the PC awake (Devices tab) ----------
+$script:AwakeInfo = @{}      # instance id (upper) -> text for the "Keeps PC awake" column
+$script:AwakeWatch = $null
+
+# Raw input device path -> PnP instance id:  \\?\HID#VID_x&PID_y&MI_00#8&abc&0&0000#{guid}  ->  HID\VID_x&PID_y&MI_00\8&ABC&0&0000
+function ConvertFrom-RawInputPath([string]$Path) {
+    $p = $Path -replace '^\\\\\?\\', ''
+    $p = $p -replace '#\{[0-9A-Fa-f-]+\}.*$', ''
+    return ($p -replace '#', '\').ToUpperInvariant()
+}
+
+# powercfg /requests -> @{ Section; Kind (DRIVER/PROCESS/SERVICE); Name; Reason }
+function Get-PowerRequests {
+    $out = @()
+    try {
+        $lines = @(& powercfg.exe /requests 2>&1 | ForEach-Object { [string]$_ })
+        $section = ''
+        for ($i = 0; $i -lt $lines.Count; $i++) {
+            $l = $lines[$i].Trim()
+            if ($l -match '^([A-Z]+):$') { $section = $Matches[1]; continue }
+            if ($l -match '^\[(DRIVER|PROCESS|SERVICE)\]\s*(.+)$') {
+                $reason = if ($i + 1 -lt $lines.Count -and $lines[$i + 1].Trim() -and $lines[$i + 1].Trim() -notmatch '^\[|^[A-Z]+:$') { $lines[$i + 1].Trim() } else { '' }
+                $out += [pscustomobject]@{ Section = $section; Kind = $Matches[1]; Name = $Matches[2].Trim(); Reason = $reason }
+            }
+        }
+    } catch { Write-Log "powercfg /requests failed: $($_.Exception.Message)" 'Debug' }
+    return $out
+}
+
+# Instance ids (upper) of devices allowed to wake the PC from sleep
+function Get-WakeEnabledIds {
+    $set = @{}
+    try {
+        foreach ($w in @(Get-CimInstance -Namespace root\wmi -ClassName MSPower_DeviceWakeEnable -ErrorAction Stop)) {
+            if ($w.Enable) { $set[(([string]$w.InstanceName) -replace '_\d+$', '').ToUpperInvariant()] = $true }
+        }
+    } catch { Write-Log "Wake settings couldn't be read: $($_.Exception.Message)" 'Debug' }
+    return $set
+}
+
+# HID\VID_x&PID_y&MI_01&COL02\... -> VID_X&PID_Y&MI_01 (collection and instance dropped)
+function Get-HidInterfaceKey([string]$Id) {
+    $parts = $Id.ToUpperInvariant() -split '\\'
+    if ($parts.Count -lt 2) { return '' }
+    return ($parts[1] -replace '&COL[0-9A-F]{2}', '')
+}
+
+function Start-AwakeCheck {
+    $ui = $script:UI
+    if ($script:AwakeWatch) { return }
+    if (-not $script:InputActivityOk) { [void][System.Windows.Forms.MessageBox]::Show("The input watcher couldn't be loaded: $($script:InputActivityError)", $script:AppName); return }
+    if (-not $ui.DevAllHid.Checked) { $ui.DevAllHid.Checked = $true }   # keyboards and mice are the usual suspects
+    # The controller reader uses the same raw-input channels; it restarts next time the Controller Test tab opens
+    try { Stop-JoyTest } catch { }
+    $w = New-Object InputActivity
+    if (-not $w.Start()) { [void][System.Windows.Forms.MessageBox]::Show("Couldn't start watching input: $($w.LastError)", $script:AppName); return }
+    $script:AwakeWatch = @{ Watcher = $w; Until = [DateTime]::UtcNow.AddSeconds(10) }
+    $ui.BtnDevAwake.Enabled = $false
+    $ui.DevAwakeNote.Text = 'Watching input for 10 s. Leave the keyboard, mouse and controllers alone...'
+    $ui.DevAwakeNote.ForeColor = $script:Theme.Accent
+    $t = New-Object System.Windows.Forms.Timer
+    $t.Interval = 500
+    $t.Add_Tick({
+        $aw = $script:AwakeWatch
+        if (-not $aw) { return }
+        $left = [Math]::Ceiling(($aw.Until - [DateTime]::UtcNow).TotalSeconds)
+        if ($left -gt 0) { $script:UI.BtnDevAwake.Text = "Watching... $left s"; return }
+        $aw.Timer.Stop(); $aw.Timer.Dispose()
+        try { Complete-AwakeCheck } catch { Write-Log "Keeps-awake check failed: $($_.Exception.Message)"; $script:UI.DevAwakeNote.Text = "Check failed: $($_.Exception.Message)" }
+    })
+    $script:AwakeWatch.Timer = $t
+    $t.Start()
+}
+
+function Complete-AwakeCheck {
+    $ui = $script:UI
+    $aw = $script:AwakeWatch
+    $results = @($aw.Watcher.Results())
+    try { $aw.Watcher.Stop() } catch { }
+    $script:AwakeWatch = $null
+    $idleMs = [InputActivity]::IdleMs()
+    $ui.BtnDevAwake.Text = 'What keeps the PC awake? (10 s)'
+    $ui.BtnDevAwake.Enabled = $true
+
+    Set-Busy 'Reading power requests and wake settings...'
+    try {
+        $requests = @(Get-PowerRequests)
+        $wake = Get-WakeEnabledIds
+    } finally { Clear-Busy }
+
+    $info = @{}
+    $add = { param($id, $text) if (-not $info.ContainsKey($id)) { $info[$id] = [System.Collections.Generic.List[string]]::new() }; $info[$id].Add($text) }
+    $byId = @{}
+    foreach ($d in @($script:DeviceCache | Where-Object { $_ })) { $byId[([string]$d.InstanceId).ToUpperInvariant()] = $d }
+
+    # 1. Input seen during the watch
+    $injected = 0; $unlisted = @()
+    foreach ($r in $results) {
+        $x = $r -split '\|', 4
+        $type = [int]$x[0]; $count = [int]$x[1]; $path = $x[3]
+        if (-not $path) { $injected += $count; continue }
+        $id = ConvertFrom-RawInputPath $path
+        $dev = $byId[$id]
+        if (-not $dev) {
+            # Another collection (&COLnn) of the same interface: match on VID/PID + interface
+            $ik = Get-HidInterfaceKey $id
+            $dev = @($byId.Values | Where-Object { (Get-HidInterfaceKey ([string]$_.InstanceId)) -eq $ik -and $ik }) | Select-Object -First 1
+        }
+        $resets = ($type -eq 0 -or $type -eq 1)
+        $text = if ($resets) { "INPUT: $count event(s) in 10 s - keeps the PC awake" } else { "Input: $count report(s) in 10 s$(if ($dev -and $dev.IsGameController) { ' (controller input alone doesn''t keep the PC awake)' })" }
+        if ($dev) { & $add ([string]$dev.InstanceId).ToUpperInvariant() $text }
+        else { $unlisted += "$id ($count)" }
+    }
+
+    # 2. Power requests from drivers (matched by VID/PID)
+    $procReq = @()
+    foreach ($q in $requests) {
+        if ($q.Kind -eq 'DRIVER' -and $q.Name -match 'VID_[0-9A-F]{4}&PID_[0-9A-F]{4}') {
+            $vp = $Matches[0].ToUpperInvariant()
+            foreach ($d in @($byId.Values | Where-Object { ([string]$_.VidPid).ToUpperInvariant() -eq $vp })) {
+                & $add ([string]$d.InstanceId).ToUpperInvariant() "Power request ($($q.Section)$(if ($q.Reason) { ": $($q.Reason)" }))"
+            }
+        } else {
+            $procReq += "$($q.Section): [$($q.Kind)] $($q.Name)$(if ($q.Reason) { " - $($q.Reason)" })"
+        }
+    }
+
+    # 3. Allowed to wake the PC from sleep
+    foreach ($d in @($byId.Values)) {
+        $uid = ([string]$d.InstanceId).ToUpperInvariant()
+        if ($wake.ContainsKey($uid)) { & $add $uid 'Can wake the PC from sleep' }
+    }
+
+    $script:AwakeInfo = @{}
+    foreach ($k in $info.Keys) { $script:AwakeInfo[$k] = (@($info[$k]) -join '; ') }
+    Fill-DeviceList
+
+    # Summary under the list
+    $notes = @()
+    $notes += "Windows last counted user input $([Math]::Round($idleMs / 1000.0, 1)) s ago."
+    if ($injected -gt 0) { $notes += "Programs sent $injected keyboard/mouse event(s) (e.g. JoyToKey, Steam Input, macro tools) - this keeps the PC awake." }
+    if ($procReq.Count) { $notes += "Other stay-awake requests: $($procReq -join ' | ')" }
+    if ($unlisted.Count) { $notes += "Input from devices not in the list: $(($unlisted | Select-Object -First 4) -join ', ')" }
+    if (-not $info.Count -and $injected -eq 0 -and -not $procReq.Count) { $notes += 'Nothing found keeping the PC awake.' }
+    $ui.DevAwakeNote.Text = $notes -join '  '
+    $ui.DevAwakeNote.ForeColor = if ($injected -gt 0 -or @($script:AwakeInfo.Values | Where-Object { $_ -match 'INPUT:|Power request' }).Count) { $script:Theme.Warn } else { $script:Theme.Ok }
+    Write-Log "Keeps-awake check: $($notes -join ' ') Devices: $((@($script:AwakeInfo.Keys | ForEach-Object { "$_ = $($script:AwakeInfo[$_])" })) -join ' | ')"
+}
+
 function Fill-DeviceList {
     $ui = $script:UI
     if (-not $ui -or -not $ui.Ready) { return }
@@ -6959,12 +7215,15 @@ function Fill-DeviceList {
             $it = New-Object System.Windows.Forms.ListViewItem([string]$d.ActualProductName)
             [void]$it.SubItems.Add([string]$d.Status)
             [void]$it.SubItems.Add((([string]$d.VidPid) -replace '&', ' '))
-            [void]$it.SubItems.Add($(if ($d.IsGameController) { 'Game controller' } else { 'HID device' }))
+            [void]$it.SubItems.Add($(if ($d.Kind) { [string]$d.Kind } elseif ($d.IsGameController) { 'Game controller' } else { 'HID device' }))
+            $awake = [string]$script:AwakeInfo[([string]$d.InstanceId).ToUpperInvariant()]
+            [void]$it.SubItems.Add($awake)
             [void]$it.SubItems.Add((Get-DeviceUsers ([string]$d.InstanceId)))
             [void]$it.SubItems.Add([string]$d.InstanceId)
             $it.Tag = [string]$d.InstanceId
             $it.UseItemStyleForSubItems = $false
             $it.SubItems[1].ForeColor = if ($d.Status -eq 'Enabled') { $script:Theme.Ok } elseif ($d.Status -eq 'Disabled') { $script:Theme.Muted } else { $script:Theme.Warn }
+            if ($awake -match 'INPUT:|Power request') { $it.SubItems[4].ForeColor = $script:Theme.Bad } elseif ($awake) { $it.SubItems[4].ForeColor = $script:Theme.Muted }
             [void]$lv.Items.Add($it)
         }
     } finally { $lv.EndUpdate() }
@@ -6975,6 +7234,12 @@ function Set-SelectedDevicesState([bool]$Enable) {
     $lv = $script:UI.DevList
     $ids = @($lv.SelectedItems | ForEach-Object { [string]$_.Tag })
     if ($ids.Count -eq 0) { return }
+    $protected = @($script:DeviceCache | Where-Object { $_ -and $_.Kind -in @('Keyboard', 'Mouse') } | ForEach-Object { [string]$_.InstanceId })
+    if (-not $Enable -and @($ids | Where-Object { $protected -contains $_ }).Count) {
+        [void][System.Windows.Forms.MessageBox]::Show('Keyboards and mice are shown for information only and are never disabled by this app (you could lock yourself out). Use Device Manager if you really need to.', $script:AppName)
+        $ids = @($ids | Where-Object { $protected -notcontains $_ })
+        if ($ids.Count -eq 0) { return }
+    }
     Set-Busy "$(if ($Enable) { 'Enabling' } else { 'Disabling' }) $($ids.Count) device(s)..."
     try {
         foreach ($id in $ids) {
@@ -8750,9 +9015,12 @@ function Initialize-ManagerWindow {
     $ui.BtnDevTest = New-UiButton 'Test input' 876 12 100 30
     $ui.DevCount = New-UiLabel 'Not scanned yet' ($W - 116) 18 104 20 'Top,Right'
     $ui.DevCount.TextAlign = 'MiddleRight'; $ui.DevCount.ForeColor = $script:Theme.Muted
-    $ui.DevList = New-UiListView 12 50 ($W - 24) ($H - 86) @('Device', 260, 'Status', 90, 'VID / PID', 110, 'Type', 120, 'Used by profiles', 180, 'Instance ID', 340)
+    $ui.DevList = New-UiListView 12 50 ($W - 24) ($H - 86) @('Device', 230, 'Status', 80, 'VID / PID', 100, 'Type', 104, 'Keeps PC awake', 300, 'Used by profiles', 130, 'Instance ID', 320)
+    $ui.BtnDevAwake = New-UiButton 'What keeps the PC awake? (10 s)' ($W - 252) ($H - 34) 240 30 'Bottom,Right'
+    $ui.DevAwakeNote = New-UiLabel 'Click the button to see which devices send input, hold stay-awake requests or can wake the PC.' 300 ($H - 34) ($W - 564) 32 'Bottom,Left,Right'
+    $ui.DevAwakeNote.ForeColor = $script:Theme.Muted
     $ui.DevList.MultiSelect = $true
-    $cDev.Controls.AddRange(@($ui.BtnDevRefresh, $ui.DevAllHid, $ui.BtnDevEnable, $ui.BtnDevDisable, $ui.BtnDevCopy, $ui.BtnDevJoy, $ui.BtnDevMgr, $ui.BtnDevTest, $ui.DevCount, $ui.DevList))
+    $cDev.Controls.AddRange(@($ui.BtnDevRefresh, $ui.DevAllHid, $ui.BtnDevEnable, $ui.BtnDevDisable, $ui.BtnDevCopy, $ui.BtnDevJoy, $ui.BtnDevMgr, $ui.BtnDevTest, $ui.DevCount, $ui.DevList, $ui.BtnDevAwake, $ui.DevAwakeNote))
     $ui.DevScan = New-UiScanIndicator $cDev 12 ($H - 28)
 
     # ================= Controller Test tab =================
@@ -9625,6 +9893,7 @@ function Register-ManagerEvents {
             $script:UI.StatusText.Text = "Copied $($all.Count) event(s)."
         }
     })
+    $ui.BtnDevAwake.Add_Click({ try { Start-AwakeCheck } catch { Write-Log "Keeps-awake check failed: $($_.Exception.Message)"; $script:UI.BtnDevAwake.Enabled = $true } })
     $ui.BtnDevTest.Add_Click({
         if ($script:UI.DevList.SelectedItems.Count -gt 0) { $script:UI.JoyWantInstance = [string]$script:UI.DevList.SelectedItems[0].Tag }
         $script:UI.JoyAll.Checked = $false
