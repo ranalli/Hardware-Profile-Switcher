@@ -36,7 +36,7 @@
 #>
 
 # Bump this before publishing a new release: running copies compare it with the published script to detect updates.
-$script:AppVersion  = '6.9.0'
+$script:AppVersion  = '6.9.1'
 $script:AppName     = 'Controller Profile Monitor'
 # Published copy of this script, used by Check for Updates (and as the install source when run via irm | iex).
 $script:RepoScriptUrl = 'https://raw.githubusercontent.com/ranalli/Hardware-Profile-Switcher/refs/heads/main/ControllerProfileMonitor.ps1'
@@ -3151,9 +3151,15 @@ function Get-AvailableGameControllers([switch]$All) {
         }
     }
 
-    $devices = Get-PnpDevice -PresentOnly -Class HIDClass -ErrorAction SilentlyContinue | Where-Object {
-        $_.FriendlyName -like '*game controller*' -or $_.HardwareID -match 'HID_DEVICE_SYSTEM_GAME' -or
-        ($All -and $_.InstanceId -match '^HID\\VID_[0-9A-F]{4}&PID_[0-9A-F]{4}')
+    $hidAll = @(Get-PnpDevice -PresentOnly -Class HIDClass -ErrorAction SilentlyContinue)
+    $isGame = { param($d) $d.FriendlyName -like '*game controller*' -or $d.HardwareID -match 'HID_DEVICE_SYSTEM_GAME' }
+    # VID/PIDs of game controllers: other HID interfaces of the same device (e.g. a dash's LED/display interface) are listed too
+    $gameVps = @{}
+    foreach ($h in $hidAll) { if ((& $isGame $h) -and $h.InstanceId -match 'VID_[0-9A-F]{4}&PID_[0-9A-F]{4}') { $gameVps[$Matches[0].ToUpperInvariant()] = $true } }
+    $devices = $hidAll | Where-Object {
+        (& $isGame $_) -or
+        ($All -and $_.InstanceId -match '^HID\\VID_[0-9A-F]{4}&PID_[0-9A-F]{4}') -or
+        ($_.InstanceId -match '^HID\\(VID_[0-9A-F]{4}&PID_[0-9A-F]{4})' -and $gameVps.ContainsKey($Matches[1].ToUpperInvariant()))
     }
     if ($All) {
         $devices = @($devices) + @(Get-PnpDevice -PresentOnly -Class Keyboard, Mouse -ErrorAction SilentlyContinue | Where-Object { $_.InstanceId -match '^HID\\' })
@@ -3180,7 +3186,9 @@ function Get-AvailableGameControllers([switch]$All) {
             Status            = (Get-DeviceDisplayStatus $_)
             VidPid            = [string]$vidPid
             IsGameController  = [bool]($_.FriendlyName -like '*game controller*' -or $_.HardwareID -match 'HID_DEVICE_SYSTEM_GAME')
-            Kind              = $(if ($_.Class -eq 'Keyboard') { 'Keyboard' } elseif ($_.Class -eq 'Mouse') { 'Mouse' } elseif ($_.FriendlyName -like '*game controller*' -or $_.HardwareID -match 'HID_DEVICE_SYSTEM_GAME') { 'Game controller' } else { 'HID device' })
+            IsRelated         = [bool]($_.Class -eq 'HIDClass' -and -not ($_.FriendlyName -like '*game controller*' -or $_.HardwareID -match 'HID_DEVICE_SYSTEM_GAME') -and $vidPid -and $gameVps.ContainsKey(([string]$vidPid).ToUpperInvariant()))
+            Kind              = $(if ($_.Class -eq 'Keyboard') { 'Keyboard' } elseif ($_.Class -eq 'Mouse') { 'Mouse' } elseif ($_.FriendlyName -like '*game controller*' -or $_.HardwareID -match 'HID_DEVICE_SYSTEM_GAME') { 'Game controller' } elseif ($vidPid -and $gameVps.ContainsKey(([string]$vidPid).ToUpperInvariant())) { 'Extra interface' } else { 'HID device' })
+            Interface         = $(if ($_.InstanceId -match '&(MI_[0-9A-F]{2})') { $Matches[1] } else { '' })
         }
     }
 
@@ -7211,8 +7219,10 @@ function Fill-DeviceList {
         $lv.Items.Clear()
         foreach ($d in @($script:DeviceCache)) {
             if (-not $d) { continue }
-            if (-not $ui.DevAllHid.Checked -and -not $d.IsGameController) { continue }
-            $it = New-Object System.Windows.Forms.ListViewItem([string]$d.ActualProductName)
+            if (-not $ui.DevAllHid.Checked -and -not $d.IsGameController -and -not $d.IsRelated) { continue }
+            $label = [string]$d.ActualProductName
+            if ($d.IsRelated) { $label = "    $label ($(if ($d.Interface) { "$($d.Interface), " })$($d.DeviceManagerName))" }
+            $it = New-Object System.Windows.Forms.ListViewItem($label)
             [void]$it.SubItems.Add([string]$d.Status)
             [void]$it.SubItems.Add((([string]$d.VidPid) -replace '&', ' '))
             [void]$it.SubItems.Add($(if ($d.Kind) { [string]$d.Kind } elseif ($d.IsGameController) { 'Game controller' } else { 'HID device' }))
