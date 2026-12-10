@@ -36,7 +36,7 @@
 #>
 
 # Bump this before publishing a new release: running copies compare it with the published script to detect updates.
-$script:AppVersion  = '6.9.1'
+$script:AppVersion  = '6.9.2'
 $script:AppName     = 'Controller Profile Monitor'
 # Published copy of this script, used by Check for Updates (and as the install source when run via irm | iex).
 $script:RepoScriptUrl = 'https://raw.githubusercontent.com/ranalli/Hardware-Profile-Switcher/refs/heads/main/ControllerProfileMonitor.ps1'
@@ -6228,6 +6228,19 @@ function Show-SettingsDialog {
     $dlg.CancelButton = $btnClose
 
     $dlg.Controls.AddRange(@($chkStartup, $chkAuto, $chkAutoInst, $btnUpdate, $lblVer, $chkNotify, $chkIface, $chkCache, $chkSafety, $lblLog, $cmbLog, $lblLogHelp, $btnFolder, $btnClose))
+    $tip = New-Object System.Windows.Forms.ToolTip
+    $tip.AutoPopDelay = 20000; $tip.InitialDelay = 500; $tip.ShowAlways = $true
+    $tip.SetToolTip($chkStartup, 'Starts the app (with admin rights) when you sign in to Windows, via a scheduled task.')
+    $tip.SetToolTip($chkAuto, 'Looks for a newer version on GitHub each time the app starts.')
+    $tip.SetToolTip($chkAutoInst, 'Installs a newer version automatically when one is found, then restarts the app.')
+    $tip.SetToolTip($btnUpdate, 'Checks GitHub for a newer version now.')
+    $tip.SetToolTip($chkNotify, 'Shows a tray notification whenever the active profile changes.')
+    $tip.SetToolTip($chkIface, 'When a profile activates, re-registers controllers whose second interface (e.g. a dash''s lights) hides them from games.')
+    $tip.SetToolTip($chkCache, 'Keeps the compiled C# helpers in the app folder (checked against SHA-256 hashes) so the app starts faster. Untick to compile in memory every start.')
+    $tip.SetToolTip($chkSafety, 'With process events active, also re-checks profiles every 15 s in case Windows missed a program starting or stopping.')
+    $tip.SetToolTip($cmbLog, 'Disabled: nothing is logged. Info: normal activity. Debug: everything, for troubleshooting.')
+    $tip.SetToolTip($btnFolder, 'Opens the folder with the settings, log, backups and cache.')
+    $tip.SetToolTip($btnClose, 'Closes this window. Changes are saved as you make them.')
 
     $chkStartup.Add_Click({
         try { Set-Startup $chkStartup.Checked }
@@ -8259,6 +8272,13 @@ function New-PathGroup([string]$Title, [string]$Hint, [string]$Which) {
     $bRun = New-UiButton 'Add running...' 0 0 104 28
     $bRem = New-UiButton 'Remove' 0 0 76 28
     $bFile.Tag = $Which; $bRun.Tag = $Which; $bRem.Tag = $Which
+    if ($script:UI.Tip) {
+        $what = switch ($Which) { 'Trig' { 'trigger program' } 'Sec' { 'companion app' } default { 'program to close' } }
+        $script:UI.Tip.SetToolTip($bFile, "Pick a $what from its .exe file.")
+        $script:UI.Tip.SetToolTip($bRun, "Pick a $what from the programs running right now.")
+        $script:UI.Tip.SetToolTip($bRem, 'Removes the selected entries from this list.')
+        $script:UI.Tip.SetToolTip($lb, $Hint)
+    }
     $flow.Controls.AddRange(@($bFile, $bRun, $bRem))
     $gb.Controls.Add($lb); $gb.Controls.Add($flow); $gb.Controls.Add($hintLabel)
     $lb.BringToFront()
@@ -8775,9 +8795,164 @@ function Update-JoyEvents {
 }
 
 # ---------- Window construction ----------
+# ---------- Tooltips: what every tab, button and option does ----------
+$script:UiTipText = [ordered]@{
+    # Header
+    BtnPause        = 'Stops (or restarts) the automatic profile switching. While paused, nothing is enabled or disabled automatically.'
+    BtnSettings     = 'Startup, updates, notifications, logging and performance options.'
+    ProfilePill     = 'The profile that is active right now. MANUAL means you activated it yourself; IDLE means no profile is active.'
+    MicPill         = 'Microphone state from the mic hotkeys: MUTED, LIVE, or OFF when no hotkey mode is active.'
+    # Dashboard
+    DashProfile     = 'Pick a profile to activate by hand with the button next to it.'
+    BtnDashActivate = 'Turns the chosen profile on now, whatever is running. It stays on until you release it.'
+    BtnDashPause    = 'Stops (or restarts) the automatic profile switching.'
+    BtnDashScan     = 'Looks for connected controllers again (useful after plugging something in).'
+    BtnDashTest     = 'Opens the Controller Test tab to see live axes and buttons.'
+    BtnDashUpdate   = 'Checks GitHub for a newer version of this app.'
+    DashProfiles    = 'Every profile with its status, controllers, trigger programs and usage stats.'
+    # Profiles
+    ProfileList     = 'Your profiles. When several trigger programs run at once, the profile nearest the top wins.'
+    BtnNew          = 'Creates a new, empty profile.'
+    BtnDup          = 'Copies the selected profile (controllers, apps, audio, mic and performance settings).'
+    BtnDelete       = 'Deletes the selected profile.'
+    BtnUp           = 'Moves the selected profile up (higher priority when several trigger programs run).'
+    BtnDown         = 'Moves the selected profile down (lower priority).'
+    BtnRename       = 'Renames the selected profile.'
+    BtnImport       = 'Loads profiles from a file exported earlier (or on another PC).'
+    BtnExport       = 'Saves the selected profile(s) to a file you can back up or share.'
+    ProfileManual   = 'Activates the selected profile now, or releases it if it is already active by hand.'
+    CtlList         = 'Tick the controllers this profile uses. Ticked ones are enabled while it is active; the order of ticked rows is the order used below.'
+    BtnCtlUp        = 'Moves the selected controller earlier in the order.'
+    BtnCtlDown      = 'Moves the selected controller later in the order.'
+    BtnCtlRefresh   = 'Looks for connected controllers again.'
+    CtlAllHid       = 'Also lists other HID devices (not just game controllers), so they can be added to this profile. Keyboards and mice are never offered.'
+    CtlEnforce      = 'When the profile activates, re-enables its controllers one at a time in the order above, so games number them the same way every time.'
+    CtlDelay        = 'Pause between controllers when re-enabling them in order (milliseconds).'
+    BtnOrderNow     = 'Re-enables this profile''s controllers in order right now.'
+    BtnJoy          = 'Opens Windows'' Game Controllers (joy.cpl) to check what games see.'
+    BtnCtlSave      = 'Saves this profile''s controller selection and order.'
+    CloseRestart    = 'Reopens the programs closed by this profile once it ends.'
+    PAudOut         = 'Default speakers/headphones while this profile is active (leave empty to keep the main default).'
+    PAudIn          = 'Default microphone while this profile is active (leave empty to keep the main default).'
+    BtnPAudRefresh  = 'Reloads the list of audio devices.'
+    BtnPAudSave     = 'Saves this profile''s audio choices.'
+    BtnMicProfile   = 'Edits the mic hotkeys of the profile selected in the list below.'
+    MicList         = 'Mic hotkeys of each profile. Double-click a profile to edit them.'
+    PerfPlan        = 'Windows power plan to use while this profile is active.'
+    PerfUsb         = 'Turns off USB selective suspend while active, so controllers aren''t put to sleep mid-game.'
+    PerfMouse       = 'Turns off mouse acceleration (Enhance pointer precision) while active.'
+    PerfDns         = 'Flushes the DNS cache when the profile activates.'
+    PerfPrio        = 'CPU priority given to the trigger program while it runs.'
+    BtnPerfSave     = 'Saves this profile''s performance settings.'
+    # Devices
+    BtnDevRefresh   = 'Looks for connected controllers and devices again.'
+    DevAllHid       = 'Also lists every other USB HID device, keyboards and mice included (those are shown for information only).'
+    BtnDevEnable    = 'Enables the selected device(s) in Windows.'
+    BtnDevDisable   = 'Disables the selected device(s) in Windows. Keyboards and mice are never disabled.'
+    BtnDevCopy      = 'Copies the selected device''s instance ID to the clipboard.'
+    BtnDevJoy       = 'Opens Windows'' Game Controllers (joy.cpl).'
+    BtnDevMgr       = 'Opens Windows Device Manager.'
+    BtnDevTest      = 'Opens the selected controller in the Controller Test tab.'
+    DevList         = 'Connected devices. Extra interfaces of a controller are listed indented under it. Keeps PC awake fills in after the 10-second check.'
+    BtnDevAwake     = 'Watches all input for 10 seconds (don''t touch anything), then shows which devices send input, hold stay-awake requests, or can wake the PC.'
+    # Controller Test
+    JoyCombo        = 'The controller to show. Move a stick or press a button if yours isn''t listed.'
+    BtnJoyAllOn     = 'Switches every game controller on and pauses the poller, for testing. Click again to put the profile state back.'
+    BtnJoyRefresh   = 'Reloads the list of controllers.'
+    BtnJoyReset     = 'Forgets the lowest/highest values seen on each axis.'
+    BtnJoyRumble    = 'Sends a short vibration to the controller (if it supports it).'
+    JoyKeys         = 'Also lists keyboard keys and mouse buttons in the event list (handy with JoyToKey).'
+    JoyAll          = 'Shows every controller enabled for the chosen profile at once, with their input events combined.'
+    JoyProfile      = 'Profile whose controllers are shown together.'
+    BtnJoyActivate  = 'Activates the chosen profile so its controllers are enabled and can be tested.'
+    BtnJoyReader    = 'Stops or starts reading controller input.'
+    JoyEvents       = 'Live list of button, axis and hat changes.'
+    BtnJoyClear     = 'Clears the event list.'
+    BtnJoyCopy      = 'Copies the event list to the clipboard.'
+    # Joystick IDs
+    IdList          = 'Windows'' joystick ID list (1-16) plus every connected controller. Right-click for more actions; double-click to diagnose.'
+    BtnIdRepair     = 'One click fix for controllers games can''t see: closes controller tools, removes leftovers, resets Windows'' saved data for them, reconnects them, then offers a restart.'
+    IdShowEmpty     = 'Also lists unused IDs.'
+    BtnIdRefresh    = 'Rescans controllers and re-checks every ID.'
+    IdMoveTo        = 'ID to give the selected controller.'
+    BtnIdMove       = 'Gives the selected controller the chosen ID. Whoever had it gets the old one (or a free one).'
+    BtnIdClear      = 'Removes the selected ID entry; the controller gets a fresh ID when it reconnects.'
+    BtnIdReset      = 'Deletes Windows'' cached data for the selected controller model (joy.cpl calibration, OEM settings) so it''s rebuilt.'
+    BtnIdDiag       = 'Explains why games can or can''t see the selected controller, with a copyable report.'
+    BtnIdResetAll   = 'Deletes ALL of Windows'' saved game controller data for your account and rebuilds it from the connected controllers.'
+    BtnIdFix        = 'Fixes broken, stale, duplicate or clashing IDs and reconnects affected controllers. Lists every step first.'
+    BtnIdReconnect  = 'Switches every enabled controller off and on again, one at a time.'
+    BtnIdRebuild    = 'Clears leftover IDs and renumbers every connected controller 1, 2, 3... (enabled ones first).'
+    BtnIdGhosts     = 'Lists USB/HID devices Windows remembers but that aren''t connected, and removes the ones you tick.'
+    BtnIdUnplug     = 'Guided clean reinstall: unplug the controller, remove everything Windows remembers about it, plug it back in.'
+    BtnIdRestore    = 'Restores registry backups made before earlier changes.'
+    BtnIdBackups    = 'Opens the folder with the .reg backups.'
+    BtnIdJoyCpl     = 'Opens Windows'' Game Controllers (joy.cpl).'
+    # USB Ports
+    BtnUsbRefresh   = 'Reads the USB tree again (do this after moving a cable).'
+    UsbOnlyGames    = 'Hides everything that isn''t on the way to a game controller.'
+    UsbDetails      = 'Also shows each device''s interfaces and HID entries.'
+    BtnUsbExpand    = 'Expands every branch.'
+    BtnUsbCollapse  = 'Collapses every branch.'
+    BtnUsbCopy      = 'Copies the tree and summary as text.'
+    UsbTree         = 'USB controllers, hubs and ports. Hover over an entry for its device ID and location.'
+    UsbSummary      = 'Load on each USB controller, and where each game controller is plugged in.'
+    # Audio, Mic, Tweaks, Log
+    MAudOut         = 'Default speakers/headphones when no profile sets its own.'
+    MAudIn          = 'Default microphone when no profile sets its own.'
+    BtnMAudRefresh  = 'Reloads the list of audio devices.'
+    BtnMAudSave     = 'Saves the main default audio devices.'
+    BtnMicGlobal    = 'Hotkeys and mode used when no profile has its own mic settings.'
+    BtnMicEdit      = 'Sets push-to-talk / push-to-mute / toggle hotkeys and the inputs they control, just for this profile.'
+    MicSuspend      = 'Turns every mic hotkey off and unmutes all the inputs they control, until you untick it.'
+    TweakList       = 'Tick a tweak to apply it, untick to undo it. Status shows what Windows currently has.'
+    BtnTweakRefresh = 'Re-reads the current state of every tweak.'
+    BtnTweakRevert  = 'Undoes every tweak this app applied, restoring the saved original values.'
+    BtnRestorePoint = 'Creates a Windows System Restore point before you change tweaks.'
+    LogLevel        = 'How much is written to the log: Disabled, Info or Debug.'
+    LogAuto         = 'Keeps the log view updating as new lines arrive.'
+    LogBox          = 'The app''s log, newest lines at the bottom.'
+    BtnLogRefresh   = 'Reloads the log.'
+    BtnLogClear     = 'Empties the log file.'
+    BtnLogFolder    = 'Opens the folder with the log, settings and backups.'
+}
+
+$script:UiTabTips = @{
+    Dashboard   = 'Overview: active profile, controllers, mic, power and recent activity.'
+    Profiles    = 'Create and edit profiles: controllers, trigger programs, companion apps, audio, mic and performance.'
+    Devices     = 'All detected controllers (and other HID devices), enable/disable them, and see what keeps the PC awake.'
+    Test        = 'Live view of a controller''s axes, buttons and hats.'
+    Ids         = 'Windows'' joystick IDs: find and fix controllers that games or joy.cpl can''t see.'
+    Usb         = 'Which USB controller, hub and port each device is plugged into.'
+    Audio       = 'Default speakers and microphone when no profile sets its own.'
+    Mic         = 'Push-to-talk, push-to-mute and toggle hotkeys for your microphones.'
+    Tweaks      = 'Optional Windows gaming and network tweaks, each reversible.'
+    Log         = 'What the app has been doing, for troubleshooting.'
+    Controllers = 'Which controllers this profile enables, and in what order.'
+    Apps        = 'Programs that trigger this profile, apps it starts, and apps it closes.'
+    AudioMic    = 'Audio devices and mic hotkeys used while this profile is active.'
+    Perf        = 'Power plan, USB suspend, mouse acceleration and priority while this profile is active.'
+}
+
+function Set-UiTips {
+    $ui = $script:UI
+    if (-not $ui.Tip) { return }
+    foreach ($k in $script:UiTipText.Keys) {
+        $c = $ui[$k]
+        if ($c -is [System.Windows.Forms.Control]) { $ui.Tip.SetToolTip($c, $script:UiTipText[$k]) }
+    }
+    foreach ($tc in @($ui.Tabs, $ui.ProfileTabs)) {
+        if (-not $tc) { continue }
+        $tc.ShowToolTips = $true
+        foreach ($pg in $tc.TabPages) { if ($script:UiTabTips.ContainsKey($pg.Name)) { $pg.ToolTipText = $script:UiTabTips[$pg.Name] } }
+    }
+}
+
 function Initialize-ManagerWindow {
     $ui = @{}
     $script:UI = $ui
+    $ui.Tip = New-Object System.Windows.Forms.ToolTip
+    $ui.Tip.AutoPopDelay = 20000; $ui.Tip.InitialDelay = 500; $ui.Tip.ReshowDelay = 150; $ui.Tip.ShowAlways = $true
     $ui.Font      = New-Object System.Drawing.Font('Segoe UI', 9)
     $ui.FontBold  = New-Object System.Drawing.Font('Segoe UI Semibold', 9.75)
     $ui.FontSmall = New-Object System.Drawing.Font('Segoe UI', 8.25)
@@ -9208,6 +9383,7 @@ function Initialize-ManagerWindow {
         Attach-UiCanvas $pair[0] $pair[1]
     }
 
+    Set-UiTips
     Register-ManagerEvents
     $ui.Ready = $true
     Write-Log 'Manager window created.' 'Debug'
