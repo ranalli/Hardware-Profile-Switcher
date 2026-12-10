@@ -36,7 +36,7 @@
 #>
 
 # Bump this before publishing a new release: running copies compare it with the published script to detect updates.
-$script:AppVersion  = '6.9.4'
+$script:AppVersion  = '6.9.5'
 $script:AppName     = 'Controller Profile Monitor'
 # Published copy of this script, used by Check for Updates (and as the install source when run via irm | iex).
 $script:RepoScriptUrl = 'https://raw.githubusercontent.com/ranalli/Hardware-Profile-Switcher/refs/heads/main/ControllerProfileMonitor.ps1'
@@ -6032,9 +6032,31 @@ function Get-AllPttInputIds {
     return @($ids)
 }
 
+# Mic hotkey inputs are saved by Windows ID; when Windows gives a microphone a new ID (port change, reinstall,
+# "2- " in its name) find it again by name, and update every saved copy (global and per-profile)
+function Repair-PttInputIds {
+    $eps = @()
+    try { $eps = @([AudioSwitcher]::GetEndpoints($true)) } catch { return }
+    if ($eps.Count -eq 0) { return }
+    $changed = $false
+    foreach ($inp in @($script:GlobalPtt.Inputs) + @($script:Profiles | Where-Object { $_.Ptt } | ForEach-Object { @($_.Ptt.Inputs) })) {
+        if (-not $inp -or -not $inp.Id) { continue }
+        if (@($eps | Where-Object { $_.Id -eq [string]$inp.Id }).Count) { continue }
+        $m = Find-AudioEndpoint $eps ([string]$inp.Id) ([string]$inp.Name)
+        if ($m) {
+            Write-Log "Mic hotkeys: '$($inp.Name)' has a new Windows ID; now controlling '$($m.Name)'."
+            $inp.Id = [string]$m.Id
+            $inp.Name = [string]$m.Name
+            $changed = $true
+        }
+    }
+    if ($changed) { try { Save-Config } catch { } }
+}
+
 # Pushes the effective push-to-talk settings into the native engine (no-op if nothing changed).
 function Update-PttEngine {
     try {
+        Repair-PttInputIds
         $eff = Get-EffectivePtt
         $inputs  = if ($eff) { @($eff.Settings.Inputs | Where-Object { $_ -and $_.Id }) } else { @() }
         $hotkeys = if ($eff) { @($eff.Settings.Hotkeys | Where-Object { $_ -and [int]$_.Vk -gt 0 }) } else { @() }
